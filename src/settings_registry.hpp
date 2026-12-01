@@ -46,13 +46,17 @@
  * finished loading the ini (see GltfRenderer::onUIRender).
  */
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include <nvgui/settings_handler.hpp>
+#include <nvutils/file_operations.hpp>
 #include <nvutils/parameter_registry.hpp>
 
 // Whether a value is remembered in ImGui.ini between runs.
@@ -166,7 +170,82 @@ public:
 
   [[nodiscard]] const std::vector<std::string>& persistedNames() const { return m_persistedNames; }
 
+  // `--name value` lines for every declared value that does not hold its default, in registration
+  // order, as the command line reads them back: a render recipe is these lines (ui_render_image.hpp).
+  // Actions and flags are left out, and so is anything declared to the registry but not here (the
+  // window size, the device, ...): those are not settings of the image.
+  [[nodiscard]] std::string changedArguments() const
+  {
+    std::string text;
+    for(const nvutils::ParameterBase* p : m_registry->getParameters())
+    {
+      if(isDefault(p->destination.raw))
+        continue;
+      const std::string value = argumentText(*p);
+      if(!value.empty())
+        text += fmt::format("--{}{}\n", p->info.name, value);
+    }
+    return text;
+  }
+
+  // A value as the config file parser reads it back: quoted when it holds a space.
+  [[nodiscard]] static std::string quoteArgument(const std::string& text)
+  {
+    return text.find_first_of(" \t,") == std::string::npos ? text : "\"" + text + "\"";
+  }
+
 private:
+  // The value of a parameter as its argument(s), each led by a space; empty when the type has no plain
+  // text form (triggers, custom parsers).
+  static std::string argumentText(const nvutils::ParameterBase& p)
+  {
+    using Type           = nvutils::ParameterBase::Type;
+    const uint32_t count = std::max(p.argCount, 1U);
+    std::string    out;
+    auto           each = [&](auto* values) {
+      for(uint32_t i = 0; i < count; i++)
+        out += fmt::format(" {}", values[i]);
+    };
+    switch(p.type)
+    {
+      case Type::BOOL8:
+        out = *p.destination.b8 ? " 1" : " 0";
+        break;
+      case Type::FLOAT32:
+        each(p.destination.f32);
+        break;
+      case Type::INT8:  // fmt would print the 8-bit types as characters
+        for(uint32_t i = 0; i < count; i++)
+          out += fmt::format(" {}", int(p.destination.i8[i]));
+        break;
+      case Type::INT16:
+        each(p.destination.i16);
+        break;
+      case Type::INT32:
+        each(p.destination.i32);
+        break;
+      case Type::UINT8:
+        for(uint32_t i = 0; i < count; i++)
+          out += fmt::format(" {}", unsigned(p.destination.u8[i]));
+        break;
+      case Type::UINT16:
+        each(p.destination.u16);
+        break;
+      case Type::UINT32:
+        each(p.destination.u32);
+        break;
+      case Type::STRING:
+        out = " " + quoteArgument(*p.destination.string);
+        break;
+      case Type::FILENAME:
+        out = " " + quoteArgument(nvutils::utf8FromPath(*p.destination.filename));
+        break;
+      default:
+        break;
+    }
+    return out;
+  }
+
   struct Default
   {
     std::function<void()> reset{};

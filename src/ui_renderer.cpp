@@ -952,13 +952,19 @@ void GltfRenderer::renderUI()
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0F, 0.0F));
     ImGui::Begin("Viewport");
 
-    // Camera smooth animation runs always
-    m_cameraManip->updateAnim();
+    // File > Render Image owns the viewport. Its modal strip already hides the viewport from the mouse
+    // (ImGui's hover tests fail under a modal), but not from the keyboard: the camera's movement keys
+    // read the raw key state and the global shortcuts are not blocked by it.
+    const bool imageRender = m_still.active();
+
+    // Camera smooth animation runs always, except while an image renders: it must keep the pose it started from
+    if(!imageRender)
+      m_cameraManip->updateAnim();
 
     // Camera orbit/pan/zoom, as camera_controls.cpp's table maps the input, unless the gizmo is
     // capturing it. The table leaves the movement keys alone while Ctrl or Alt is held, since those
     // combinations are application shortcuts (Ctrl+S, Ctrl+D, ...).
-    if(!m_visualHelpers.transform.isDragging())
+    if(!imageRender && !m_visualHelpers.transform.isDragging())
       camera_controls::update(*m_cameraManip, ImGui::GetCurrentWindow());
 
     // Handle mouse clicks and gizmo interaction in the viewport
@@ -972,22 +978,33 @@ void GltfRenderer::renderUI()
 
     // Viewport-scoped keyboard shortcuts (G, T, Home, Space): live while the viewport is hovered or
     // focused. Called every frame from inside this window; the routing decides (ui_commands.cpp).
-    m_commands.dispatch(ui::KeyScope::eViewport);
+    if(!imageRender)
+      m_commands.dispatch(ui::KeyScope::eViewport);
 
     // Display the tonemapped viewport image. The Animation Strip below is an
     // overlay (drawn on top of the image), so the image uses the full content
     // region and always matches what is displayed. Capture the
     // image's top-left before drawing so we can anchor the overlay with no
     // item-spacing fudge factor.
-    const ImVec2 imageTopLeft = ImGui::GetCursorScreenPos();
-    const ImVec2 imageSize    = ImGui::GetContentRegionAvail();
+    ImVec2 imageTopLeft = ImGui::GetCursorScreenPos();
+    ImVec2 imageSize    = ImGui::GetContentRegionAvail();
+    if(imageRender)
+    {
+      // The image has its own shape: fit it in the panel, centered, rather than stretch it
+      const float  aspect = float(m_still.size().x) / float(std::max(m_still.size().y, 1));
+      const float  fitted = std::min(imageSize.x, imageSize.y * aspect);
+      const ImVec2 fit(fitted, fitted / aspect);
+      imageTopLeft = ImVec2(imageTopLeft.x + (imageSize.x - fit.x) * 0.5F, imageTopLeft.y + (imageSize.y - fit.y) * 0.5F);
+      imageSize = fit;
+      ImGui::SetCursorScreenPos(imageTopLeft);
+    }
     ImGui::Image(m_resources.tonemappedUi, imageSize);
 
     // Black-viewport guard: with Environment Type = None there is no sky/HDR light. If the scene
     // also has no punctual lights and no emissive materials, nothing is lit. Unless a Solid Color
     // background is set (which still fills the frame), the viewport is fully black -- warn the user
     // rather than leaving them staring at an empty frame.
-    if(m_resources.settings.envSystem == shaderio::EnvSystem::eNone && !m_resources.settings.useSolidBackground)
+    if(!imageRender && m_resources.settings.envSystem == shaderio::EnvSystem::eNone && !m_resources.settings.useSolidBackground)
     {
       const nvvkgltf::Scene* scene = m_resources.getScene();
       const bool hasLight = scene && (!scene->getRenderLights().empty() || m_resources.sceneVk.numEmissiveTriangles() > 0);
@@ -995,16 +1012,18 @@ void GltfRenderer::renderUI()
         drawNoLightOverlay(imageTopLeft, imageSize);
     }
 
-    renderTextureIsolateBar(imageTopLeft, imageSize);
+    if(!imageRender)
+      renderTextureIsolateBar(imageTopLeft, imageSize);
 
     // The glyphs of the lights and cameras: they have no geometry, so nothing else shows where they are.
     // The selected one is drawn even when the glyphs are switched off.
-    ui::viewport_icons::drawIcons(ImGui::GetWindowDrawList(), viewportIconRequest(imageTopLeft, imageSize));
+    if(!imageRender)
+      ui::viewport_icons::drawIcons(ImGui::GetWindowDrawList(), viewportIconRequest(imageTopLeft, imageSize));
 
     // Axis gizmo: anchored to the 3D image's bottom-left, nudged up by one
     // frame-height when the Animation Strip is showing so the two don't overlap.
-    const bool stripVisible = m_resources.animationControl.showStrip;
-    if(m_resources.settings.showAxis)
+    const bool stripVisible = m_resources.animationControl.showStrip && !imageRender;
+    if(m_resources.settings.showAxis && !imageRender)
     {
       const float  axisSize   = 25.f;
       const float  dpi        = ImGui::GetWindowDpiScale();
@@ -1096,6 +1115,11 @@ void GltfRenderer::renderUI()
     ImGui::End();
   }
 #endif
+
+  m_renderImage.draw(
+      m_app->getWindowHandle(),
+      [this](const render_image::Options& options, std::string& error) { return writeRenderRecipe(options, error); },
+      [this](const render_image::Options& options, std::string& error) { return startStillRender(options, error); }, m_still);
 
   // Application-level delete confirmation (works regardless of which windows are open)
   if(m_openDeletePopupNextFrame)
@@ -1209,6 +1233,7 @@ void GltfRenderer::renderFileMenu(std::filesystem::path& sceneToLoadFilename)
   ImGui::Separator();
   m_commands.menuItem("file.saveImage");
   m_commands.menuItem("file.saveScreen");
+  m_commands.menuItem("file.renderImage");
   ImGui::Separator();
   m_commands.menuItem("file.exit");
   ImGui::EndMenu();
@@ -1546,6 +1571,15 @@ void GltfRenderer::registerCommands()
                   .group   = "File",
                   .binding = {kCtrl | kAlt | kShift | ImGuiKey_I},
                   .run     = requestFlag(m_menuRequests.saveScreenFile)});
+  m_commands.add({.id      = "file.renderImage",
+                  .label   = "Render Image...",
+                  .icon    = ICON_MS_PHOTO_CAMERA,
+                  .group   = "File",
+                  .tooltip = "Render the scene with the current settings at the resolution and samples you choose, or "
+                             "save them as a recipe that any build can render: vk_gltf_renderer <recipe>",
+                  .binding = {kCtrl | kAlt | ImGuiKey_R},
+                  .run     = [this] { m_renderImage.open(renderImageDefaults()); },
+                  .enabled = validScene});
   m_commands.add(
       {.id = "file.exit", .label = "Exit", .icon = ICON_MS_POWER_SETTINGS_NEW, .group = "File", .binding = {kCtrl | ImGuiKey_Q}, .run = [this] {
          m_app->close();
@@ -1839,7 +1873,8 @@ void GltfRenderer::renderMenu()
   // The global key bindings; the viewport's are polled by the viewport window, F11 by
   // updatePresentationMode(). A command only raises a request (m_menuRequests) where its work has
   // to wait for the menus to close.
-  m_commands.dispatch(ui::KeyScope::eGlobal);
+  if(!m_still.active())  // File > Render Image owns the application until it ends
+    m_commands.dispatch(ui::KeyScope::eGlobal);
 
   std::filesystem::path sceneToLoadFilename{};
   GltfRenderer::windowTitle();

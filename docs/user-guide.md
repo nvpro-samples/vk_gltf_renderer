@@ -835,6 +835,34 @@ Press **Ctrl+Shift+R** or use `Tools > Reload Shaders` to hot-reload all Slang s
 
 Both are also available from **File > Save Image** and **File > Save Screen Image**.
 
+### Rendering an Image
+
+**File > Render Image...** (`Ctrl+Alt+R`) renders the scene with all the current settings at a resolution
+and sample count of your choice, whatever the size of the viewport. It runs in the application: the
+render targets take the image's size, the viewport shows the image accumulating (fitted, not stretched),
+and the editor is locked until the image is saved or you **Cancel**, so nothing restarts the
+accumulation. The viewport's size and sample cap then come back. Only the path tracer renders images.
+A final denoise, if one is on, is part of the saved image. The result window offers **Open Image** and
+**Open Folder**. The resolution can keep its aspect ratio (**Lock aspect ratio**).
+
+The popup can also **Save Recipe Only** and **Copy Render Command**. A *recipe* is a plain command-line
+config file holding the scene, the environment (an HDR file, or a sky written next to the recipe as
+`.sky.json`), the camera, every setting that differs from its default, and `--headless`. Render it
+later, with this build or any other, by passing it as the argument:
+
+```bash
+vk_gltf_renderer my_render.recipe.txt
+vk_gltf_renderer my_render.recipe.txt --ptMaxSamples 4096 --size 3840 2160 --output big.png
+```
+
+Later options win over the recipe. Settings are written by name and only when changed, so a build that
+lacks one of them is the only thing that can object: the parser stops at an option it does not know.
+The scene is read from its file on disk, so save edits first; the animation time is not recorded.
+The code is
+in `src/ui_render_image.*` (popup, progress strip, result window, the render's state) and
+`src/renderer_recipe.cpp` (what the recipe contains, and the render
+itself: `startStillRender`, `updateStillRender`, `finishStillRender`).
+
 ### Statistics
 
 Open via **Windows > Statistics**. Shows scene counts (nodes, primitives, materials, triangles, lights,

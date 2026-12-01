@@ -68,6 +68,7 @@
 #include "camera_controls.hpp"
 #include "ui_busy_window.hpp"
 #include "ui_commands.hpp"
+#include "ui_render_image.hpp"
 #include "ui_scene_browser.hpp"
 #include "ui_inspector.hpp"
 #include "ui_presentation_mode.hpp"
@@ -465,7 +466,7 @@ private:
   BenchmarkController::HeadlessFrameInfo         benchmarkFrameInfo() const;
   std::vector<BenchmarkController::MemorySample> benchmarkMemorySamples() const;
   void                                           saveHeadlessOutputImage();
-  void saveViewportImage(const std::filesystem::path& filename);  // .hdr: linear render, else tonemapped
+  VkResult saveViewportImage(const std::filesystem::path& filename);  // .hdr: linear render, else tonemapped
   std::filesystem::path headlessOutputPathOrDefault() const;
   void                  logDenoiserTimings() const;  // DENOISER_TIMING lines (headless)
   // --outputSamples: the samples per pixel of the image shown, and which one it is (DisplayBuffer)
@@ -745,6 +746,26 @@ private:
   glm::mat4 m_prevMVP{1.f};  // Previous MVP matrix for motion vectors
 
   VkCommandPool m_transientCmdPool{};  // Command pool for transient command buffers
+
+  // File > Render Image: the recipe of this session, and the render itself (renderer_recipe.cpp). The
+  // render takes the viewport over: the render targets are resized to the image's resolution, the
+  // sample cap is the image's, and both are put back when the image is saved or the render cancelled.
+  [[nodiscard]] render_image::Options renderImageDefaults() const;
+  bool                                writeRenderRecipe(const render_image::Options& options, std::string& error) const;
+  bool                                startStillRender(const render_image::Options& options, std::string& error);
+  void                                updateStillRender();  // top of the frame: resize in, cancel, resize back
+  void                                resizeTargetsNow(const VkExtent2D& size);
+  void                                finishStillRender();  // after the frame that completed it: save the image
+  void                                resizeTargets(VkCommandBuffer cmd, const VkExtent2D& size);
+  render_image::Dialog                m_renderImage;
+  render_image::StillRender           m_still;
+  VkExtent2D                          m_panelSize{};  // what the viewport panel asked for; the targets return to it
+  int                                 m_stillSavedMaxSamples{0};
+  bool                                m_stillSavedAnimPlay{false};  // the animation and the KHR_interactivity graph are
+  bool                                m_stillSavedInteractivityPlay{false};  // paused while the image renders
+  bool                                m_stillResize{false};   // the targets still have to take the image's size
+  bool                                m_stillRestore{false};  // and, at the end, the panel's size back
+  bool m_stillSave{false};  // the image is complete: save it once this frame is submitted
 
   SettingsRegistry                m_settings;           // Single declaration point for every setting
   nvgui::SettingsHandler          m_settingsHandler;    // Settings handler for ImGui.ini

@@ -38,6 +38,7 @@ C++20. Host and device share structs via `shaders/shaderio.h`.
 | Runtime behavior, editor workflows, features | [docs/user-guide.md](docs/user-guide.md) |
 | DLSS / OptiX / OIDN denoising, motion vectors, jitter/reset (incl. why animated meshes ghost) | [docs/denoising.md](docs/denoising.md) |
 | Headless timing / scripted GPU benchmarks / convergence against each build's own reference | [docs/benchmarking.md](docs/benchmarking.md), [utils/benchmark/README.md](utils/benchmark/README.md) |
+| File > Render Image, render recipes (`vk_gltf_renderer <recipe>`) | [docs/user-guide.md](docs/user-guide.md) (§ Rendering an Image); code in `src/ui_render_image.*`, `src/renderer_recipe.cpp` |
 | Capture the UI (panels + viewport) or script-drive selection to review UI/UX | [docs/benchmarking.md](docs/benchmarking.md) (§ UI inspection) |
 | Test suite: running (CTest vs. direct), adding tests, benchmarks | [tests/README.md](tests/README.md) |
 | Where scene/model assets come from | [docs/external_assets.md](docs/external_assets.md), [docs/resources.md](docs/resources.md) |

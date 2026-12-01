@@ -80,6 +80,8 @@ set(TEST_SOURCES
     # Phase 5a: NOAA sun position, checked against astronomy rather than recorded output
     test_sun_position.cpp
     ${CMAKE_SOURCE_DIR}/src/sun_position.cpp
+    # File > Render Image: the recipe settings and the state of the render
+    test_render_image.cpp
     # OptiX / OIDN auto-denoise schedule: interval multiples and the final image (header only)
     test_denoiser_schedule.cpp
     # Path tracer samples per frame: ending on stops, the Auto SPP controller (header only)

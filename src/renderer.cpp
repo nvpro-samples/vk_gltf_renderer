@@ -1034,6 +1034,13 @@ void GltfRenderer::onDetach()
 // Resize the G-Buffer and the renderers
 void GltfRenderer::onResize(VkCommandBuffer cmd, const VkExtent2D& size)
 {
+  m_panelSize = size;  // while an image renders the targets keep its size, and return to this one afterwards
+  if(!m_still.active())
+    resizeTargets(cmd, size);
+}
+
+void GltfRenderer::resizeTargets(VkCommandBuffer cmd, const VkExtent2D& size)
+{
   m_resources.appMemoryTracker.untrack("GBuffers", m_resources.gBuffers, Resources::eImgCount);
   NVVK_CHECK(m_resources.gBuffers.update(cmd, size));
   m_resources.gBuffers.cmdClear(cmd);
@@ -1252,6 +1259,8 @@ void GltfRenderer::updateSampleCaptures()
 // its copy on the same queue and waits for it, so it sees this frame's tonemapped image.
 void GltfRenderer::onPostRender()
 {
+  if(m_stillSave)
+    finishStillRender();
   if(m_sampleCapture.pending.empty() || !m_app)
     return;
   saveViewportImage(m_sampleCapture.pending);
@@ -1261,11 +1270,11 @@ void GltfRenderer::onPostRender()
 // One rule for every way the viewport is saved (File > Save Image, --output, --outputSamples, the
 // benchmark screenshot): a .hdr file gets the linear rendered image, so it can be measured; any
 // other extension gets what the screen shows.
-void GltfRenderer::saveViewportImage(const std::filesystem::path& filename)
+VkResult GltfRenderer::saveViewportImage(const std::filesystem::path& filename)
 {
   const Resources::ImageType imageType =
       nvutils::extensionMatches(filename, ".hdr") ? Resources::eImgRendered : Resources::eImgTonemapped;
-  m_app->saveImageToFile(m_resources.gBuffers.getColorImage(imageType), m_resources.gBuffers.getSize(), filename);
+  return m_app->saveImageToFile(m_resources.gBuffers.getColorImage(imageType), m_resources.gBuffers.getSize(), filename);
 }
 
 void GltfRenderer::saveHeadlessOutputImage()
@@ -1407,6 +1416,10 @@ void GltfRenderer::onUIRender()
   applyPendingTextureRebuild();   // frame-top: full GPU texture rebuild for a prior-frame structural edit (see method)
   applyPendingTextureTailSync();  // frame-top: incremental append/remove for a prior-frame import/undo/redo (see method)
   applyPendingSamplerUpdate();    // frame-top: in-place VkSampler update for a prior-frame sampler wrap/filter edit
+  // File > Render Image: the targets take the image's size, or give the viewport's back. Here and not in
+  // onRender(): the resize replaces the viewport image's ImGui descriptor, which the panels record
+  // below, so a resize after them would leave this frame drawing with a freed one.
+  updateStillRender();
 
   // Advance the thumbnail cache's deferred-free ring before any panel acquires thumbnails this frame.
   m_thumbnailCache.beginFrame(m_app->getFrameCycleSize());
@@ -1752,6 +1765,9 @@ void GltfRenderer::onRender(VkCommandBuffer cmd)
     if(m_resources.settings.renderSystem == RenderingMode::ePathtracer && m_resources.accumulationComplete())
     {
       m_pathTracer.onAccumulationComplete(cmd, m_resources);
+      // File > Render Image: this frame shows the final image (and its denoise); it is saved once submitted
+      if(m_still.active() && !m_stillResize)
+        m_stillSave = true;
       // A headless run given --ptMaxSamples is done: this frame shows the final image (and its
       // denoise, which OptiX makes on this first idle frame), and --frames is only an upper bound.
       if(isHeadlessMode() && m_parameterParser && m_parameterParser->wasParsed("ptMaxSamples") && m_app)
@@ -1772,7 +1788,9 @@ void GltfRenderer::onRender(VkCommandBuffer cmd)
         dlss->evaluateNr(cmd);
       }
 #endif
-  silhouette(cmd);
+  // The frame that is saved shows the image alone: no selection outline, grid or gizmo
+  if(!m_stillSave)
+    silhouette(cmd);
   updateSampleCaptures();  // --outputSamples: the image is final for this frame
   // KHR_interactivity hover detection: record this frame's cursor readback after silhouette's own
   // read of eImgSelection (see HoverPicker::requestReadback's comment for why that ordering avoids
@@ -1801,7 +1819,7 @@ void GltfRenderer::onRender(VkCommandBuffer cmd)
     m_pendingAnchorResult = nvvk::SemaphoreState::makeFixed(m_app->getFrameSignalSemaphore());
     m_pendingAnchorPick.reset();
   }
-  if(!isAutomatedRun())
+  if(!m_stillSave && !isAutomatedRun())
   {
     renderVisualHelpers(cmd);
   }
