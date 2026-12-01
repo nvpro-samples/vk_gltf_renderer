@@ -495,9 +495,9 @@ image alone describes the sky and not the scene's dominant light**. For a daylit
 is the smaller half by a wide margin -- at a 15 degree sun, the sky integrates to ~6 while the sun
 delivers ~22 in the same units.
 
-The firefly clamp is the case where that bit: it defaults to the environment's luminance integral,
-which is exactly such a quantity. An `.hdr` file has its sun baked in and needs no correction; an
-analytic sky with a sun of its own does. `GltfRenderer::defaultFireflyClamp` adds the sun back, in
+The firefly clamp is the case where that bit: its Auto choice sets it from the environment's luminance
+integral, which is exactly such a quantity. An `.hdr` file has its sun baked in and needs no correction; an
+analytic sky with a sun of its own does. `GltfRenderer::autoFireflyClamp` adds the sun back, in
 the integral's own units -- a disk of radiance L covering solid angle W contributes max(L) x W to
 that sum, which is its illuminance.
 
@@ -505,16 +505,20 @@ Two things about *which* sun, both learned the hard way:
 
 - **The sun above the atmosphere, not the one currently shining.** The attenuated sun is the
   honest answer to "how much light is there now" and the wrong answer here: it goes to zero at
-  dusk and takes the clamp with it. Measured, the attenuated version gave 0.34 at 2 degrees below
+  dusk and takes the value with it. Measured, the attenuated version gave 0.34 at 2 degrees below
   the horizon, 0.03 at 5, and exactly 0 at 10 -- which the shader reads as *disabled*, so it
   flipped from crushing every sample to not clamping at all. The unattenuated value is a property
   of the star rather than the hour, so it holds steady through a time-of-day scrub while still
   following the atmosphere: Mars' sun is dimmer, and editing the solar irradiance moves it.
-- **Calibrated once per environment, not per bake.** A commit happens every time the sun moves or
-  a slider settles, and the clamp is a starting point rather than a derived quantity -- it has to
-  accommodate emissive materials and punctual lights that the environment integral knows nothing
-  about. Recomputing it on a gesture as ordinary as dragging the sun would throw away whatever the
-  user had set. `GltfRenderer::calibrateFireflyClamp` is the single place that sets it.
+- **Auto is refreshed on events, not every frame or bake.** The clamp is a choice: Off (0), User (a value the user
+  edits) or Auto (a value sized to the light in the scene). Auto is recomputed when the environment changes kind or
+  loads a new HDR, when a scene loads, when a light or an emissive material is edited, and when the HDR intensity
+  changes. Not on every bake: a commit happens every time the sun moves or a slider settles, and the sky's
+  integral swings with the sun, so a value that followed it would move while the sun is dragged. Switching to User
+  from Off or Auto starts from the Auto value of that moment and keeps it: the scene never changes a user value. The
+  Firefly Clamp row warns when a user value is below Auto, which a new HDR, a brighter sun or a new light can cause.
+  One setting holds the choice (`ptFireflyClamp`: 0 is Off, above 0 the user's value, -1 Auto), so a value saved by
+  an older build restores as User.
 
 Resulting range for Earth: ~27.6 with the sun down, ~39.4 at zenith.
 
@@ -522,6 +526,27 @@ Note what this does *not* fix. The clamp scales with the sun's *illuminance*, wh
 carries its *radiance*, and a half-degree disk at physical brightness has an enormous radiance
 (~3e5 here) for a modest illuminance. Scenes with sharp speculars may still want it raised by hand
 -- which is now something that sticks.
+
+### What a firefly clamp can and cannot do
+
+Off by default, and an Auto value that removes fireflies at a cost, is a measured choice. Every threshold on a log
+grid, plus the integral and the brightest texel of the HDR, was compared with an unclamped render of the same seeds,
+for a metal-sphere grid, a helmet, a glass dragon, a closed room with open and with glazed windows, and a
+glass-and-mirror caustic scene, under up to 21 HDRs (overcast skies to a sun carrying nearly all of the integral) at
+several rotations. What it showed:
+
+- The fireflies that survive light sampling and MIS are few (tens of pixels in a 640 x 480 frame at 32 samples) and
+  they are the glossy highlights of the sun or of studio lights. A threshold that removes them removes that
+  highlight's energy: no threshold built from the environment alone separates the two. Smooth HDRs, the glass dragon
+  and the rooms had none.
+- A threshold at the integral removed every firefly but kept only a third of the highlight energy under an HDR with a
+  sun. That is what Auto sets for an HDR at intensity 1 in a scene without lights, which is how it was measured; Auto
+  adds the sun, the lights and the HDR intensity on top (`GltfRenderer::autoFireflyClamp`). A threshold at the brightest texel removed none and lost none: no tighter value did better
+  on both.
+- The tonemapped error at 32 samples did not improve with any threshold. So a clamp is a cosmetic tool, not a
+  noise reducer, and not something to apply silently.
+
+Not measured: the effect with a denoiser on, and the emissive and directional-light terms of the clamp.
 
 ## Both renderers must agree
 

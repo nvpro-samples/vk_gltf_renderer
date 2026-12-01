@@ -33,6 +33,7 @@
 #include <nvvk/debug_util.hpp>
 
 #include "gltf_scene_omm.hpp"
+#include "shaders/gltf_scene_io.h.slang"
 #include "tinygltf_utils.hpp"
 
 namespace {
@@ -114,6 +115,8 @@ void nvvkgltf::SceneOmm::destroy()
   m_indexBuffers.clear();
 
   m_primitives.clear();
+  m_alloc->destroyBuffer(m_bPrimInfo);
+  m_bPrimInfo = {};
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -260,6 +263,7 @@ void nvvkgltf::SceneOmm::create(VkCommandBuffer cmd, nvvk::CmdUploaderInterface&
                                      VMA_MEMORY_USAGE_AUTO, {}, kMicromapInputAlignment));
     NVVK_CHECK(staging.appendBuffer(mm.triangles, 0, trianglesBytes));
     NVVK_DBG_NAME(mm.triangles.buffer);
+    mm.triangleStride = triangleStride;
 
     // Query build sizes, then create the micromap storage + scratch buffers and the micromap object.
     // The size query reads the usage histogram and stride; the device addresses are filled at record time.
@@ -307,6 +311,7 @@ void nvvkgltf::SceneOmm::create(VkCommandBuffer cmd, nvvk::CmdUploaderInterface&
   }
 
   // --- Upload the per-primitive micromap index buffers and record the linkage ---
+  std::vector<shaderio::OmmPrimitive> primInfo(renderPrimitives.size());
   for(uint32_t primID = 0; primID < renderPrimitives.size(); primID++)
   {
     const tinygltf::Primitive* prim = renderPrimitives[primID].pPrimitive;
@@ -375,7 +380,8 @@ void nvvkgltf::SceneOmm::create(VkCommandBuffer cmd, nvvk::CmdUploaderInterface&
       const uint8_t* base = buf.data.data() + srcBegin;
 
       // Repack tightly (de-interleave if the accessor is strided).
-      std::vector<uint8_t> tight(size_t(accessor.count) * compSize);
+      // Padded to a whole number of 32-bit words: the debug view reads the indices as uint32.
+      std::vector<uint8_t> tight((size_t(accessor.count) * compSize + 3) & ~size_t(3));
       for(size_t e = 0; e < accessor.count; e++)
         std::memcpy(&tight[e * compSize], base + e * srcStride, compSize);
 
@@ -392,6 +398,22 @@ void nvvkgltf::SceneOmm::create(VkCommandBuffer cmd, nvvk::CmdUploaderInterface&
     }
 
     out.valid = true;
+
+    shaderio::OmmPrimitive& info = primInfo[primID];
+    info.triangles               = reinterpret_cast<uint32_t*>(m_micromaps[micromapIdx].triangles.address);
+    info.indices                 = reinterpret_cast<uint32_t*>(out.indexAddress);
+    info.triangleStride          = m_micromaps[micromapIdx].triangleStride;
+    info.indexStride             = out.indexStride;
+    info.baseTriangle            = out.baseTriangle;
+  }
+
+  // Per-primitive info for the Opacity Micromap debug view (consumed through GltfScene::ommPrimitives).
+  if(!primInfo.empty())
+  {
+    NVVK_CHECK(m_alloc->createBuffer(m_bPrimInfo, std::span(primInfo).size_bytes(),
+                                     VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT));
+    NVVK_CHECK(staging.appendBuffer(m_bPrimInfo, 0, std::span(primInfo)));
+    NVVK_DBG_NAME(m_bPrimInfo.buffer);
   }
 
   // --- Flush uploads, then record the micromap builds (build inputs must be resident first) ---

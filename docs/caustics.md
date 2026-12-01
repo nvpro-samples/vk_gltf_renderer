@@ -362,8 +362,6 @@ more noise (the old limit forced sharper, noisier disks in the cores).
   thin-walled: no refraction, no caustic. Add `KHR_materials_volume` thickness.
 - **Shaders are compiled at run time from the source tree** in a development build, so an old executable run against
   new shaders is a different program: compare builds in separate trees.
-- **The firefly clamp is recalibrated** when the environment loads, so `--ptFireflyClamp` on the command line does
-  not stick in a headless run.
 
 ## 8. Limits and known biases
 
@@ -373,7 +371,10 @@ more noise (the old limit forced sharper, noisier disks in the cores).
   no caustic, and it is not a caster: the path tracer handles the light seen through it as without this feature.
 - Casters are smooth (see `isCausticCaster()`) and opaque in coverage; a stochastic-blend caster is not handled. No
   volume scattering inside casters; with an orthographic camera the feature is
-  off (the splats project with a perspective camera's measure); the camera medium is ignored; no dispersion.
+  off (the splats project with a perspective camera's measure); the camera medium is ignored.
+- **Dispersion**: a photon takes one wavelength at the first dispersive glass (`KHR_materials_dispersion`, with a thickness) it
+  refracts into, keeps it for the rest of its path and carries its color weight, the way a path does (`bsdf::needsWavelength`,
+  `bsdf::takeWavelength`), so a prism's caustic is a spectrum. The photon map stores that colored flux.
 - The path tracer's **roughness regularization** (a surface after a rough one is at least as rough, glass included)
   still blurs the glass of paths the photons do not cover. That is a separate known issue of the path tracer.
 - Photons end after `CAUSTIC_MAX_DEPTH` caster interactions.
@@ -514,7 +515,7 @@ Section 11 explains how to measure a change.
 
 - **Solid dielectrics from converters** (no `KHR_materials_volume`): an option to treat a closed transmissive mesh as
   a solid, or a converter that writes a thickness, so that scenes like the Cornell Caustic work as authored.
-- **Dispersion** (continuous wavelengths on the photons), **alpha cutouts** and **media** (photon
+- **Alpha cutouts** and **media** (photon
   beams for the caustics through water with scattering), **rough casters** (glossy caustics through the gather),
   **orthographic** cameras.
 - **Gather at later receivers** without the fixed count: Russian roulette on the number of receivers.

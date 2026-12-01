@@ -32,8 +32,6 @@
 #include "common.h.slang"
 
 // NVSHADERS are under: https://github.com/nvpro-samples/nvpro_core2/tree/main/nvshaders
-#include "nvshaders/bsdf_functions.h.slang"
-#include "nvshaders/bsdf_types.h.slang"
 #include "nvshaders/functions.h.slang"
 #include "nvshaders/hdr_env_sampling.h.slang"
 #include "nvshaders/light_contrib.h.slang"
@@ -41,9 +39,8 @@
 #include "sky_background.h.slang"  // makeSkySunLight
 #include "aerial_perspective.h.slang"
 #include "gltf_light_ies.h.slang"
-#include "nvshaders/pbr_ggx_microfacet.h.slang"
-#include "nvshaders/pbr_direct_eval.h.slang"
-#include "nvshaders/pbr_ibl_eval.h.slang"
+#include "bsdf/bsdf_tables.h.slang"   // lookupAlbedos
+#include "bsdf/bsdf_ambient.h.slang"  // ambient: the environment's light on the six lobes
 #include "nvshaders/ray_utils.h.slang"
 #include "nvshaders/sample_blur.h.slang"
 
@@ -121,82 +118,23 @@ struct PixelOutput
 // Roughness drives the mip LOD via `applyIorToRoughness(roughness, ior) * log2(size)`, the same
 // mapping the Khronos reference uses.
 
+// The Khronos reference's mapping from roughness to the blur of the screen-space sample (ibl.glsl). It only picks the mip of the
+// captured image the refracted ray reads; the BSDF's own transmission lobe takes alpha as it is.
+float applyIorToRoughness(float roughness, float ior)
+{
+  return roughness * clamp(ior * 2.0 - 2.0, 0.0, 1.0);
+}
+
 float3 getTransmissionSample(float2 uv, float roughness, float ior)
 {
   float framebufferLod = log2(float(OPAQUE_COLOR_SIZE)) * applyIorToRoughness(roughness, ior);
   return texturesHdr[HDR_OPAQUE_INDEX].SampleLevel(uv, framebufferLod).rgb;
 }
 
-#if GLTF_USE_RETROREFLECTION
-// KHR_materials_retroreflection excludes additional lobes -- transmission, clearcoat, and sheen --
-// from the mirrored-V blend: they see the real V and are added back untouched (see the
-// `cf - cfBrdf` isolation below). Anisotropy and iridescence stay in, since they're direction-
-// dependent modifiers of the base metal/dielectric lobe and must see the same (mirrored) V that
-// lobe uses (per Khronos spec author confirmation, github.com/KhronosGroup/glTF/pull/2610).
-PbrMaterial disableExcludedRetroLobes(PbrMaterial mat)
-{
-  mat.transmission              = 0.0f;
-  mat.diffuseTransmissionFactor = 0.0f;
-  mat.clearcoat                 = 0.0f;
-  mat.sheenColor                = float3(0.0f);
-  return mat;
-}
-
-// MRM (Portsmouth et al. 2026): blend reflection lobes only; keep regular BTDF (Portsmouth Sec. 5).
-float3 bsdfEvalPunctualKhronosMRM(PbrMaterial mat, float3 V, float3 pointToLight, float3 lightIntensity, float3 transmissionRay, float dttThickness, Sampler2D sheenLUT)
-{
-  float3 cf = bsdfEvaluatePunctualKhronos(mat, V, pointToLight, lightIntensity, transmissionRay, dttThickness, sheenLUT);
-  if(mat.retroreflection <= 0.0f)
-    return cf;
-
-  PbrMaterial matBrdf = disableExcludedRetroLobes(mat);
-  float3 cfBrdf = bsdfEvaluatePunctualKhronos(matBrdf, V, pointToLight, lightIntensity, transmissionRay, dttThickness, sheenLUT);
-
-  // V is outgoing (toward camera); MRM uses the incident view ray: reflect(-V, N).
-  float3 Vp = reflect(-V, mat.N);
-  float3 crBrdf = bsdfEvaluatePunctualKhronos(matBrdf, Vp, pointToLight, lightIntensity, transmissionRay, dttThickness, sheenLUT);
-  return (cf - cfBrdf) + lerp(cfBrdf, crBrdf, mat.retroreflection);
-}
-
-float3 evalKhronosIBLMRM(PbrMaterial mat,
-                         float3      V,
-                         SamplerCube diffuseCube,
-                         SamplerCube glossyCube,
-                         Sampler2D   lut,
-                         Sampler2D   sheenLUT,
-                         float4      envRotation,
-                         float       envIntensity,
-                         float       dttThickness,
-                         float3      f_specular_transmission,
-                         bool        haveTransmissionSample)
-{
-  float3 cf = evalKhronosIBL(mat, V, diffuseCube, glossyCube, lut, sheenLUT, envRotation, envIntensity, dttThickness,
-                             f_specular_transmission, haveTransmissionSample);
-  if(mat.retroreflection <= 0.0f)
-    return cf;
-
-  PbrMaterial matBrdf = disableExcludedRetroLobes(mat);
-  float3      cfBrdf  = evalKhronosIBL(matBrdf, V, diffuseCube, glossyCube, lut, sheenLUT, envRotation, envIntensity,
-                                       dttThickness, float3(0.0f), false);
-
-  float3 Vp     = reflect(-V, mat.N);
-  float3 crBrdf = evalKhronosIBL(matBrdf, Vp, diffuseCube, glossyCube, lut, sheenLUT, envRotation, envIntensity,
-                                 dttThickness, float3(0.0f), false);
-  return (cf - cfBrdf) + lerp(cfBrdf, crBrdf, mat.retroreflection);
-}
-#endif
-
-float3 getIBLVolumeRefraction(float3   n,
-                              float3   v,
-                              float    perceptualRoughness,
-                              float3   baseColor,
-                              float3   worldPos,
-                              float3x3 modelMatrix3,
-                              float    ior,
-                              float    thickness,
-                              float3   attenuationColor,
-                              float    attenuationDistance,
-                              float    dispersion)
+// The radiance arriving through the surface along the view: the captured opaque image where the view ray, refracted through
+// a slab of the material's thickness, leaves it, attenuated by the medium it crossed. The tint of the glass (transmissionColor) is
+// the BSDF's: ambient() and shadeLight() apply it.
+float3 getIBLVolumeRefraction(float3 n, float3 v, float perceptualRoughness, float3 worldPos, float3x3 modelMatrix3, float ior, float thickness, float3 sigmaT, float dispersion)
 {
   // Khronos uses a 4x4 model matrix; we only need column lengths for thickness scaling. We pass
   // a mat3 of the upper-left of objectToWorld which is sufficient.
@@ -214,7 +152,7 @@ float3 getIBLVolumeRefraction(float3   n,
   if(dispersion > 0.0)
   {
     // Per-channel IOR for chromatic dispersion (ibl.glsl:73-95).
-    float halfSpread = (ior - 1.0) * 0.025 * dispersion;
+    float halfSpread = bsdf::dispersionHalfSpread(ior, dispersion);
     float iors[3]    = { ior - halfSpread, ior, ior + halfSpread };
 
     [unroll]
@@ -246,8 +184,63 @@ float3 getIBLVolumeRefraction(float3   n,
     transmittedLight = getTransmissionSample(refractionCoords, perceptualRoughness, ior);
   }
 
-  float3 attenuatedColor = applyVolumeAttenuation(transmittedLight, transmissionRayLength, attenuationColor, attenuationDistance);
-  return attenuatedColor * baseColor;
+  return bsdf::volumeTransmittance(sigmaT, transmissionRayLength) * transmittedLight;
+}
+
+// The prefiltered environment as the BSDF's ambient light reads it (shaders/bsdf/bsdf_ambient.h.slang): the Lambert- and the
+// GGX-prefiltered cubemaps, in the frame the environment is rotated to and scaled by its intensity. Every sky type goes through them:
+// the analytic skies are baked into them by EnvBaker and a loaded HDR fills them on load.
+struct RasterEnvironment : bsdf::IEnvironment
+{
+  SamplerCube diffuseCube;
+  SamplerCube glossyCube;
+  float4      rotation;  // unit quaternion taking the cubemaps' frame to world
+  float       intensity;
+  bool        enabled;  // false: no environment, no indirect light (SceneFrameInfoFlags::eSceneUseNoEnvironment)
+
+  float3 diffuse(float3 n)
+  {
+    if(!enabled)
+      return float3(0.0);
+    return diffuseCube.SampleLevel(quatRotateInverse(rotation, n), 0.0).rgb * intensity;
+  }
+
+  // The GGX prefilter is mip-mapped: the perceptual roughness scales linearly to [0, mipCount - 1].
+  float3 glossy(float3 dir, float perceptualRoughness)
+  {
+    if(!enabled)
+      return float3(0.0);
+    uint2 size;
+    uint  mipCount;
+    glossyCube.GetDimensions(0, size.x, size.y, mipCount);
+    return glossyCube.SampleLevel(quatRotateInverse(rotation, dir), perceptualRoughness * float(mipCount - 1)).rgb * intensity;
+  }
+};
+
+// KHR_materials_volume: what Beer's law leaves of the light after `distance` in the material's medium.
+float3 slabTransmittance(bsdf::Material m, float distance)
+{
+  return distance > 0.0 ? bsdf::volumeTransmittance(bsdf::extinctionCoefficient(m.medium), distance) : float3(1.0);
+}
+
+// One punctual light: f(V, L) |N.L| of the six lobes, times the light's intensity (singleLightContribution, attenuation in it).
+// `m` is thin-walled (the rasterizer reads the thickness and does not refract, see the fragment shader): the reflecting lobes see
+// the light where it is, the specular transmission sees it where the light would be after the slab -- shifted by the
+// transmission ray, as the Khronos reference does -- and both transmitting lobes lose what the medium absorbs. The attenuations
+// are what slabTransmittance gave for each one's path.
+float3 shadeLight(bsdf::Material m, bsdf::View v, bsdf::LutAlbedoTable albedoTable, float3 pointToLight, float3 intensity, float3 transmissionRay, float3 btdfAttenuation, float3 dtAttenuation)
+{
+  if(v.V.z <= 0.0)
+    return float3(0.0);
+  const float3 L = normalize(pointToLight);
+  float3       f = bsdf::evaluateReflection(m, v, L, albedoTable);
+  float        pdf;  // the densities belong to the sampler
+  if(m.transmission > 0.0)
+    f += btdfAttenuation
+         * bsdf::lobeValue(m, v, bsdf::kLobeBtdf, v.V, m.core.frame.toLocal(normalize(pointToLight - transmissionRay)), albedoTable, pdf);
+  if(m.diffuseTransmission > 0.0)
+    f += dtAttenuation * bsdf::lobeValue(m, v, bsdf::kLobeDt, v.V, m.core.frame.toLocal(L), albedoTable, pdf);
+  return f * intensity;
 }
 
 //------------------------------------------------------------------------------
@@ -331,10 +324,10 @@ PixelOutput fragmentMain(VertexOutput input, uint primitiveID: SV_PrimitiveID, f
   // Evaluate the material at the hit point
   MeshState mesh          = MeshState(hit.nrm, hit.tangent, hit.bitangent, hit.geonrm, hit.uv, false, 0.0f);
   mesh.baseColorVertexMul = hit.color;
-  PbrMaterial pbrMat      = evaluateMaterial(material, mesh, allImages, allSamplers, pushConst.gltfScene->textureInfos);
+  bsdf::Material bsdfMat  = evaluateMaterial(material, mesh, allImages, allSamplers, pushConst.gltfScene->textureInfos);
 
-  output.color.xyz = pbrMat.baseColor;
-  output.color.a   = pbrMat.opacity * (1.0 - pbrMat.transmission);
+  output.color.xyz = bsdfMat.core.baseColor;
+  output.color.a   = bsdfMat.core.opacity * (1.0 - bsdfMat.transmission);
 
   // Write ObjectID for silhouette (0 = no hit, N+1 = render node N); silhouette uses bitmask for selection
   output.selection = float4(asfloat(pushConst.renderNodeID + 1), 0, 0, 0);
@@ -343,8 +336,8 @@ PixelOutput fragmentMain(VertexOutput input, uint primitiveID: SV_PrimitiveID, f
   if(pushConst.frameInfo.visualization != Visualization::eRendered)
   {
     float3              vizColor;
-    VisualizationResult vizResult =
-        applyVisualization(pbrMat, hit, pushConst.frameInfo.visualization, pushConst.renderPrimID, primitiveID, -1, vizColor);
+    VisualizationResult vizResult = applyVisualization(bsdfMat, hit, pushConst.frameInfo.visualization,
+                                                       pushConst.renderPrimID, primitiveID, ommNone(), vizColor);
     if(pushConst.frameInfo.visualization == Visualization::eTextureIsolate)
     {
       TextureIsolateHit isolateHit;
@@ -364,165 +357,142 @@ PixelOutput fragmentMain(VertexOutput input, uint primitiveID: SV_PrimitiveID, f
 
   if(material.alphaMode == AlphaMode::eAlphaModeMask)
   {
-    if(pbrMat.opacity < material.alphaCutoff)
+    if(bsdfMat.core.opacity < material.alphaCutoff)
       discard;
   }
+
+#if GLTF_USE_TRANSMISSION
+  // The opaque pass also draws the double-sided transmissive materials (they are in the scene's solid double-sided bucket as well as the
+  // blend one). Before the capture exists they have nothing to refract: the second pass draws them, and a surface drawn here would be
+  // captured and then seen through itself.
+  if(bsdfMat.transmission > 0.0 && pushConst.opaqueColorReady == 0)
+    discard;
+#endif
 
 #if GLTF_USE_UNLIT
   // KHR_materials_unlit: skip lighting entirely. Match Khronos pbr.frag (color = baseColor + emissive).
   if(material.unlit > 0)
   {
-    float finalA = (material.alphaMode == AlphaMode::eAlphaModeBlend) ? pbrMat.opacity : 1.0;
-    output.color = float4(pbrMat.baseColor + pbrMat.emissive, finalA);
+    float finalA = (material.alphaMode == AlphaMode::eAlphaModeBlend) ? bsdfMat.core.opacity : 1.0;
+    output.color = float4(bsdfMat.core.baseColor + bsdfMat.core.emissive, finalA);
     return output;
   }
 #endif
 
   const float3 V = -worldRayDirection;
 
-  // Result
-  float3 contribution = float3(0);
+  // The rasterizer cannot measure the path through a medium, so it reads the thickness and treats the surface as a thin wall: the
+  // lobes are the thin-walled ones (no refraction), and what the slab does comes from the screen-space sample of the refracted view
+  // (below), the shifted light (shadeLight) and Beer's law over the slab's length.
+  const float thickness = bsdfMat.thickness;
+  bsdfMat.thickness     = 0.0;
+
+  // The lobes of shaders/bsdf, the same functions the path tracer calls, at this view. The environment and the lights below only
+  // choose what light arrives; what the surface does with it is the BSDF's.
+  float            ggxB;  // the table's B, for the environment light
+  const bsdf::View view =
+      bsdf::makeView(bsdfMat, V, bsdf::lookupAlbedos(bsdfMat, V, texturesHdr[HDR_LUT_INDEX], texturesHdr[HDR_SHEEN_INDEX], ggxB));
+  const bsdf::LutAlbedoTable albedoTable = {texturesHdr[HDR_LUT_INDEX]};  // the diffuse reads the GGX table at the light too
 
   // Effective IOR for transmission ray and screen-space refraction (path tracer uses ior2/ior1
   // already; we mirror that to keep raster geometry identical).
-  float effectiveIor        = pbrMat.ior2 / max(pbrMat.ior1, 1e-5);
-  float perceptualRoughness = sqrt(pbrMat.roughness.y);
+  const float effectiveIor        = bsdfMat.eta.y / max(bsdfMat.eta.x, 1e-5);
+  const float perceptualRoughness = sqrt(bsdfMat.core.alpha.y);
 
   // Model scale (length of each objectToWorld column) is needed by the volume transmission ray
   // and by the diffuse-transmission thickness scaling. Compute once.
-  float3 modelScale = float3(length(renderNode.objectToWorld[0].xyz), length(renderNode.objectToWorld[1].xyz),
-                             length(renderNode.objectToWorld[2].xyz));
+  const float3 modelScale = float3(length(renderNode.objectToWorld[0].xyz), length(renderNode.objectToWorld[1].xyz),
+                                   length(renderNode.objectToWorld[2].xyz));
 
   // World-space thickness for KHR_materials_diffuse_transmission's volume attenuation
   // (`pbr.frag:145`). Hoisted here so it's available to the punctual evaluator regardless of
   // the env mode.
-  float dttThickness = (pbrMat.thickness > 0.0) ? (pbrMat.thickness * (modelScale.x + modelScale.y + modelScale.z) / 3.0) : 0.0;
+  const float dttThickness = (thickness > 0.0) ? (thickness * (modelScale.x + modelScale.y + modelScale.z) / 3.0) : 0.0;
 
   // Pre-compute the volume transmission ray (object-space refraction direction * thickness *
   // model scale). Used by both the screen-space sample and the punctual BTDF.
   float3 transmissionRay = float3(0.0);
 #if GLTF_USE_TRANSMISSION
-  if(pbrMat.transmission > 0.0 && pbrMat.thickness > 0.0)
+  if(bsdfMat.transmission > 0.0 && thickness > 0.0)
   {
-    float3 refractionVector = refract(-V, normalize(pbrMat.N), 1.0 / max(effectiveIor, 1e-5));
-    transmissionRay         = normalize(refractionVector) * pbrMat.thickness * modelScale;
+    float3 refractionVector = refract(-V, normalize(bsdfMat.core.frame.N), 1.0 / max(effectiveIor, 1e-5));
+    transmissionRay         = normalize(refractionVector) * thickness * modelScale;
   }
 #endif
 
-  // Screen-space transmitted radiance (KHR_materials_transmission) computed once for both
-  // env-mode branches when the opaque-color framebuffer was captured this frame.
-  bool   haveTransmissionSample  = false;
-  float3 f_specular_transmission = float3(0.0);
+  // The prefiltered environment: every sky type goes through the same cubemaps. There used to be a branch with a hardcoded
+  // hemispherical ambient plus a punctual sun standing in whenever the environment was not an HDR -- which meant raster sky
+  // lighting never matched the path tracer, for any sky. There is now one path and no stand-in.
+  RasterEnvironment environment;
+  environment.diffuseCube = texturesCube[HDR_DIFFUSE_INDEX];
+  environment.glossyCube  = texturesCube[HDR_GLOSSY_INDEX];
+  environment.rotation    = pushConst.frameInfo.envRotation;
+  environment.intensity   = pushConst.frameInfo.envIntensity;
+  environment.enabled     = !hasFlag(pushConst.frameInfo.flags, SceneFrameInfoFlags::eSceneUseNoEnvironment);
+
+  // What arrives through a transmissive surface (KHR_materials_transmission): the captured opaque image the refracted view reads
+  // (screen-space transmission, ibl.glsl:58-114), which is independent of the environment, so a transmissive material composes it
+  // with no environment too.
+  float3 behind = float3(0.0);
 #if GLTF_USE_TRANSMISSION
-  if(pbrMat.transmission > 0.0 && pushConst.opaqueColorReady != 0)
+  if(bsdfMat.transmission > 0.0)
   {
     float3x3 m3 = float3x3(renderNode.objectToWorld[0].xyz, renderNode.objectToWorld[1].xyz, renderNode.objectToWorld[2].xyz);
-    f_specular_transmission =
-        getIBLVolumeRefraction(pbrMat.N, V, perceptualRoughness, pbrMat.baseColor, hit.pos, m3, effectiveIor,
-                               pbrMat.thickness, pbrMat.attenuationColor, pbrMat.attenuationDistance, pbrMat.dispersion);
-    haveTransmissionSample = true;
+    behind = getIBLVolumeRefraction(bsdfMat.core.frame.N, V, perceptualRoughness, hit.pos, m3, effectiveIor, thickness,
+                                    bsdf::extinctionCoefficient(bsdfMat.medium), bsdfMat.dispersion);
   }
 #endif
 
-  // Indirect lighting. Every sky type goes through the same prefiltered cubemaps: the analytic
-  // skies are baked into them by EnvBaker and a loaded HDR fills them on load. This used to branch, with a hardcoded hemispherical ambient
-  // plus a punctual sun standing in whenever the environment was not an HDR -- which meant raster
-  // sky lighting never matched the path tracer, for any sky. There is now one path and no
-  // stand-in.
-  if(hasFlag(pushConst.frameInfo.flags, SceneFrameInfoFlags::eSceneUseNoEnvironment))
-  {
-    // No environment: no indirect lighting. Only punctual/emissive scene lights contribute.
-    // Screen-space transmission is unrelated to the environment (it refracts whatever is behind
-    // the surface), so transmissive materials still compose it — matching the Sky/HDR branches.
-#if GLTF_USE_TRANSMISSION
-    if(haveTransmissionSample)
-      contribution = lerp(contribution, f_specular_transmission, pbrMat.transmission);
-#endif
-  }
-  else
-  {
-    // Single-call Khronos split-sum evaluator (matches `pbr.frag:162-228`).
-    // Handles diffuse, specular (isotropic/anisotropic), sheen, clearcoat, iridescence,
-    // diffuse-transmission volume attenuation, and optional screen-space transmission mixing.
-#if GLTF_USE_RETROREFLECTION
-    contribution += evalKhronosIBLMRM(pbrMat, V, texturesCube[HDR_DIFFUSE_INDEX], texturesCube[HDR_GLOSSY_INDEX],
-                                      texturesHdr[HDR_LUT_INDEX], texturesHdr[HDR_SHEEN_INDEX],
-                                      pushConst.frameInfo.envRotation, pushConst.frameInfo.envIntensity, dttThickness,
-                                      f_specular_transmission, haveTransmissionSample);
-#else
-    contribution +=
-        evalKhronosIBL(pbrMat, V, texturesCube[HDR_DIFFUSE_INDEX], texturesCube[HDR_GLOSSY_INDEX],
-                       texturesHdr[HDR_LUT_INDEX], texturesHdr[HDR_SHEEN_INDEX], pushConst.frameInfo.envRotation,
-                       pushConst.frameInfo.envIntensity, dttThickness, f_specular_transmission, haveTransmissionSample);
-#endif
-
-    // KHR_materials_scatter needs no separate term here: evaluateMaterial() maps it onto the
-    // diffuse-transmission / diffuse-reflection lobes for the raster pipeline (the spec's
-    // thin-walled approximation of volumetric scattering), so the IBL composite above already
-    // accounts for it.
-  }
-
-  // Apply ambient occlusion to indirect lighting only (matches Khronos pbr.frag).
-  contribution *= pbrMat.occlusion;
+  // Indirect light: the six lobes' split sum over the environment. KHR_materials_scatter needs no separate term: evaluateMaterial()
+  // maps it onto the diffuse-transmission / diffuse-reflection lobes for the raster pipeline (the spec's thin-walled approximation of
+  // volumetric scattering), so it is in the lobes. Ambient occlusion applies to the indirect light only (matches Khronos pbr.frag).
+  float3 contribution = bsdf::ambient(bsdfMat, view, ggxB, environment, behind, slabTransmittance(bsdfMat, dttThickness))
+                        * bsdfMat.core.occlusion;
 
   // Emissive under the clearcoat layer (`pbr.frag:373`).
-  contribution += pbrMat.emissive * (float3(1.0) - pbrMat.clearcoat * khronosClearcoatFresnel(pbrMat, V));
+  contribution += bsdfMat.core.emissive * (1.0 - view.kc);
 
-  // Punctual lights — Khronos-faithful direct lighting: spec-correct KHR_lights_punctual
-  // attenuation via `singleLightContribution`, then per-light layered BSDF via
-  // `bsdfEvaluatePunctualKhronos` (VdotH Schlick + height-correlated Smith + Khronos composite).
-  // Intensity is computed once per light at the front-surface position; only the BTDF lobe gets
-  // the transmission-ray shift applied internally (intentional fix vs. `pbr.frag:316`).
+  // Punctual lights: spec-correct KHR_lights_punctual attenuation via `singleLightContribution`, then the lobes per light.
+  // Intensity is computed once per light at the front-surface position; only the transmission lobe gets the shifted light and the
+  // slab's absorption (intentional fix vs. `pbr.frag:316`, which recomputes the intensity at the exit).
   // One past the scene's lights when the sky supplies its own sun, matching the path tracer's
   // punctualLightCount(); getSkySunLightRaster() returns it for that last index.
-  const int rasterLightCount = pushConst.gltfScene.numLights + (pushConst.frameInfo->rendererSunLight != 0 ? 1 : 0);
+  const float3 btdfAttenuation  = slabTransmittance(bsdfMat, length(transmissionRay));
+  const float3 dtAttenuation    = slabTransmittance(bsdfMat, dttThickness);
+  const int    rasterLightCount = pushConst.gltfScene.numLights + (pushConst.frameInfo->rendererSunLight != 0 ? 1 : 0);
+  const bool transmissive = bsdfMat.diffuseTransmission > 0.0 || bsdfMat.transmission > 0.0;  // as the path tracer's test
   for(int i = 0; i < rasterLightCount; i++)
   {
     GltfLight light =
         (i >= pushConst.gltfScene.numLights) ? makeSkySunLight(pushConst.frameInfo) : pushConst.gltfScene.lights[i];
     applySkySunLight(light, i, pushConst.frameInfo);  // no-op unless this is the marked sun
-    LightContrib contrib = singleLightContribution(light, hit.pos, pbrMat.N);
+    // A surface with a transmitting lobe is lit from behind as well (a backlit leaf, a sheet of glass): as in the path tracer, the
+    // light is not culled by the shading normal there, and the lobes decide what it does.
+    const float3 cullNormal = lightCullNormal(light, hit.pos, bsdfMat.core.frame.N, transmissive);
+    LightContrib contrib    = singleLightContribution(light, hit.pos, cullNormal);
     contrib.intensity *= evalIesFactor(pushConst.gltfScene, light, hit.pos);  // EXT_lights_ies
     if(all(contrib.intensity == 0.0))
       continue;
 
     // contrib.incidentVector points from the light toward the surface (= propagation direction).
-    // The evaluator wants the unnormalized surface-to-light vector (length matters for the
-    // BTDF transmission-ray shift to match `pbr.frag:303`).
+    // The transmission lobe wants the unnormalized surface-to-light vector: its length matters for the
+    // shift by the transmission ray (`pbr.frag:303`).
     float3 pointToLight;
     if(light.type == LightType::eLightTypeDirectional)
       pointToLight = -contrib.incidentVector;
     else
       pointToLight = -contrib.incidentVector * contrib.distance;
 
-#if GLTF_USE_RETROREFLECTION
-    contribution += bsdfEvalPunctualKhronosMRM(pbrMat, V, pointToLight, contrib.intensity, transmissionRay,
-                                               dttThickness, texturesHdr[HDR_SHEEN_INDEX]);
-#else
-    contribution += bsdfEvaluatePunctualKhronos(pbrMat, V, pointToLight, contrib.intensity, transmissionRay,
-                                                dttThickness, texturesHdr[HDR_SHEEN_INDEX]);
-#endif
+    contribution += shadeLight(bsdfMat, view, albedoTable, pointToLight, contrib.intensity, transmissionRay, btdfAttenuation, dtAttenuation);
   }
 
 
   // Final alpha. Khronos pbr.frag writes a=1.0 for opaque/mask and `baseColor.a` for blend, and
-  // relies on the screen-space transmission sample to make transmissive surfaces see-through.
-  //
-  // When the transmission framebuffer sample IS available (`haveTransmissionSample`), the
-  // fragment color already contains the refracted backdrop, so alpha stays at the authored
-  // opacity -- reducing it by `(1 - transmission)` would multiply SRC_ALPHA=0 and the surface
-  // would vanish entirely (SRC_ALPHA blending: `0*src + 1*dst` = background kept as-is).
-  //
-  // When we do NOT have a sample (sky mode with no capture, or transmissive material in a
-  // scene that never triggered the opaque-color pass), we fall back to alpha-based see-through
-  // so the surface still lets the background show by reducing alpha by transmission.
+  // relies on the screen-space transmission sample to make transmissive surfaces see-through: the
+  // fragment color already contains the refracted backdrop, so alpha stays at the authored opacity.
   float finalAlpha = 1.0;
   if(material.alphaMode == AlphaMode::eAlphaModeBlend)
-    finalAlpha = pbrMat.opacity;
-#if GLTF_USE_TRANSMISSION
-  if(pbrMat.transmission > 0.0 && !haveTransmissionSample)
-    finalAlpha *= (1.0 - pbrMat.transmission);
-#endif
+    finalAlpha = bsdfMat.core.opacity;
 
   // Aerial perspective: the air between the eye and this fragment. The same function the path
   // tracer calls, on the same inputs, so the two paths' haze cannot drift. Unshadowed -- the

@@ -65,6 +65,51 @@
 
 // The window toggles: the "Windows" commands with an on/off state. The Windows menu and the toolbar
 // both list them, in the order registerCommands() adds them.
+// Level color of the Opacity Micromap view: keep in sync with ommLevelColor() in shaders/common.h.slang.
+static ImVec4 ommLevelColor(int level)
+{
+  constexpr int kMaxLevel = 12;  // OMM_MAX_LEVEL in common.h.slang
+  const float   hue       = 0.7f * (1.0f - std::clamp(float(level) / float(kMaxLevel), 0.0f, 1.0f));
+  auto          channel   = [hue](float offset) {
+    const float shifted = hue + offset;
+    return std::clamp(std::abs((shifted - std::floor(shifted)) * 6.0f - 3.0f) - 1.0f, 0.0f, 1.0f);
+  };
+  return ImVec4(0.15f + 0.7f * channel(0.0f), 0.15f + 0.7f * channel(2.0f / 3.0f), 0.15f + 0.7f * channel(1.0f / 3.0f), 1.0f);
+}
+
+// Legend of the Opacity Micromap visualization: fill = subdivision level, outline = microtriangle edge.
+static void drawOpacityMicromapLegend()
+{
+  ImGui::TextDisabled("Fill: micromap subdivision level");
+  const float swatchHeight = ImGui::GetFrameHeight();
+  const float swatchW = std::max(swatchHeight * 0.6f, (ImGui::GetContentRegionAvail().x - 12 * 2.0f) / 13.0f);  // fit the panel
+  for(int level = 0; level <= 12; level++)
+  {
+    if(level > 0)
+      ImGui::SameLine(0.0f, 2.0f);
+    ImGui::PushID(level);
+    const ImVec4 color = ommLevelColor(level);
+    ImGui::ColorButton("##lvl", color, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoDragDrop,
+                       ImVec2(swatchW, swatchHeight));
+    // The level number, in black or white depending on the swatch brightness
+    char levelText[4];
+    snprintf(levelText, sizeof(levelText), "%d", level);
+    const ImVec2 rectMin   = ImGui::GetItemRectMin();
+    const ImVec2 rectMax   = ImGui::GetItemRectMax();
+    const ImVec2 textSize  = ImGui::CalcTextSize(levelText);
+    const float  luminance = 0.299f * color.x + 0.587f * color.y + 0.114f * color.z;
+    ImGui::GetWindowDrawList()->AddText(ImVec2(0.5f * (rectMin.x + rectMax.x - textSize.x),
+                                               0.5f * (rectMin.y + rectMax.y - textSize.y)),
+                                        luminance > 0.5f ? IM_COL32(0, 0, 0, 255) : IM_COL32(255, 255, 255, 255), levelText);
+    if(ImGui::IsItemHovered())
+      ImGui::SetTooltip("Level %d (%d microtriangles)", level, 1 << (2 * level));
+    ImGui::PopID();
+  }
+  ImGui::TextDisabled("Black outline: opaque, resolved by the micromap");
+  ImGui::TextDisabled("Yellow outline, dim fill: unknown, any-hit runs");
+  ImGui::TextDisabled("Flat green / yellow: no micromap data");
+}
+
 static bool isWindowToggle(const ui::Command& cmd)
 {
   return cmd.group != nullptr && std::strcmp(cmd.group, "Windows") == 0 && cmd.checked;
@@ -851,6 +896,9 @@ void GltfRenderer::renderUI()
                                            int32_t(shaderio::Visualization::eOpacityMicromap));
           changed |= PE::Checkbox("Wireframe", &m_resources.settings.wireframe, "Overlay wireframe on rendered meshes");
           PE::end();
+          if(m_resources.settings.visualization == shaderio::Visualization::eOpacityMicromap
+             && m_resources.settings.renderSystem == RenderingMode::ePathtracer)
+            drawOpacityMicromapLegend();  // NOLINT
           if(m_resources.settings.renderSystem == RenderingMode::ePathtracer)
           {
             if(ImGui::CollapsingHeader("Path Tracer", ImGuiTreeNodeFlags_DefaultOpen))
@@ -984,10 +1032,16 @@ void GltfRenderer::renderUI()
 
   ui::help::renderWindows(m_help, *m_cameraManip, m_commands, m_app->getPhysicalDevice());
 
-  // Status bar along the bottom of the window. Only while it has something to say: the rasterizer has
-  // no shader to report, and an empty strip would only take room from the viewport.
-  if(m_resources.settings.showStatusBar && !m_presentation.isActive() && m_resources.settings.renderSystem == RenderingMode::ePathtracer)
-    ui::statusbar::render({.pathTracer = m_pathTracer.getStatus(m_resources)});
+  // Status bar along the bottom of the window, reporting whichever renderer draws the viewport
+  if(m_resources.settings.showStatusBar && !m_presentation.isActive())
+  {
+    ui::statusbar::Content content;
+    if(m_resources.settings.renderSystem == RenderingMode::ePathtracer)
+      content.pathTracer = m_pathTracer.getStatus(m_resources);
+    else
+      content.rasterizer = m_rasterizer.getStatus(m_resources);
+    ui::statusbar::render(content);
+  }
 
   // Show the busy window while a worker is busy or a load is still running on the GPU
   if(m_busy.isVisible())

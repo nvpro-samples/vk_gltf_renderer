@@ -30,6 +30,7 @@
 #include <cstring>
 
 #include <glm/glm.hpp>
+#include <glm/gtc/packing.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
 #include "nvutils/logger.hpp"
@@ -123,7 +124,7 @@ void populateShaderMaterial(shaderio::GltfShadeMaterial& dstMat, const tinygltf:
   dstMat.pbrBaseColorFactor = glm::make_vec4<double>(srcMat.pbrMetallicRoughness.baseColorFactor.data());
   dstMat.pbrMetallicFactor  = static_cast<float>(srcMat.pbrMetallicRoughness.metallicFactor);
   dstMat.pbrRoughnessFactor = static_cast<float>(srcMat.pbrMetallicRoughness.roughnessFactor);
-  dstMat.normalTextureScale = static_cast<float>(srcMat.normalTexture.scale);
+  dstMat.normalScales       = glm::packHalf2x16(glm::vec2(static_cast<float>(srcMat.normalTexture.scale), 1.0F));
   dstMat.occlusionStrength  = static_cast<float>(srcMat.occlusionTexture.strength);
 
   if(!srcMat.emissiveFactor.empty())
@@ -163,6 +164,18 @@ void populateShaderMaterial(shaderio::GltfShadeMaterial& dstMat, const tinygltf:
   handleTexture(dstMat.clearcoatRoughnessTexture, clearcoat.roughnessTexture);
   handleTexture(dstMat.clearcoatTexture, clearcoat.texture);
   handleTexture(dstMat.clearcoatNormalTexture, clearcoat.normalTexture);
+  {  // the coat normal map's scale: tinygltf_utils keeps only the texture index, the extension's JSON has the scale
+    const auto ext       = srcMat.extensions.find(KHR_MATERIALS_CLEARCOAT_EXTENSION_NAME);
+    float      coatScale = 1.0F;
+    if(ext != srcMat.extensions.end() && ext->second.IsObject())
+    {
+      // Value::Get(key) asserts on a value that is not an object, and the texture is optional: look before reading its scale
+      const tinygltf::Value& texture = ext->second.Get("clearcoatNormalTexture");
+      if(texture.IsObject() && texture.Get("scale").IsNumber())
+        coatScale = static_cast<float>(texture.Get("scale").GetNumberAsDouble());
+    }
+    dstMat.normalScales = (dstMat.normalScales & 0xFFFFu) | (glm::packHalf2x16(glm::vec2(coatScale, 0.0F)) & 0xFFFFu) << 16;
+  }
 #endif
 
 #if MAT_EXT_SPECULAR

@@ -601,7 +601,6 @@ void Dlss::evaluateNr(VkCommandBuffer cmd)
   params.InIntensity              = m_nrSettings.intensity;
   params.InLocalToneStrength      = m_nrSettings.localToneStrength;
   params.InLocalStructureStrength = m_nrSettings.localStructureStrength;
-  params.InGlobalToneStrength     = m_nrSettings.globalToneStrength;
   params.InStyle                  = m_nrSettings.style;
   params.InUseAutoMask            = (pMask != nullptr) ? 0 : (m_nrSettings.useAutoMask ? 1 : 0);
   params.InSkinStructureStrength  = m_nrSettings.skinStructureStrength;
@@ -1033,6 +1032,30 @@ Dlss::Quality Dlss::getQuality() const
   if(raw < 0 || raw >= static_cast<int>(Quality::eCount))
     return Quality::eOff;
   return static_cast<Quality>(raw);
+}
+
+namespace {
+// One row per Dlss::Quality, in enum order: the short name, and the label of the Quality combo
+struct QualityLabel
+{
+  const char* name  = nullptr;
+  const char* combo = nullptr;
+};
+constexpr QualityLabel kQualityLabels[] = {
+    {"Off", "Off"},
+    {"DLAA", "DLAA (native res)"},
+    {"Quality", "Quality (~67%)"},
+    {"Balanced", "Balanced (~58%)"},
+    {"Performance", "Performance (~50%)"},
+    {"Ultra Performance", "Ultra Perf (~33%)"},
+};
+static_assert(std::size(kQualityLabels) == static_cast<size_t>(Dlss::Quality::eCount), "kQualityLabels must have one row per Quality");
+}  // namespace
+
+const char* Dlss::qualityName(Quality quality)
+{
+  const auto index = static_cast<size_t>(quality);
+  return kQualityLabels[index < std::size(kQualityLabels) ? index : 0].name;
 }
 
 bool Dlss::isFallback() const
@@ -1758,21 +1781,14 @@ bool Dlss::onUiSettingsSr(Resources& resources)
 
   // Quality combo: Off, DLAA (native-res AA), or one of the four upscale presets. Switching
   // mode forces an NGX feature recreate (NGX bakes input resolution at create time).
-  static const char* kQualityLabels[] = {
-      "Off",                 // Quality::eOff
-      "DLAA (native res)",   // Quality::eDLAA
-      "Quality (~67%)",      // Quality::eQuality
-      "Balanced (~58%)",     // Quality::eBalanced
-      "Performance (~50%)",  // Quality::ePerformance
-      "Ultra Perf (~33%)",   // Quality::eUltraPerformance
-  };
-  static_assert(IM_ARRAYSIZE(kQualityLabels) == static_cast<int>(Quality::eCount), "Quality combo labels must match Quality enum count");
   int currentQuality = static_cast<int>(getQuality());
 
   namespace PE = nvgui::PropertyEditor;
   PE::begin();
-  if(PE::Combo("Quality", &currentQuality, kQualityLabels, IM_ARRAYSIZE(kQualityLabels), 0,
-               "DLSS Super Resolution mode. Off bypasses DLSS; DLAA renders at native resolution; Quality through Ultra Performance render smaller and upscale."))
+  if(PE::Combo(
+         "Quality", &currentQuality, [](void*, int i) { return kQualityLabels[i].combo; }, nullptr,
+         static_cast<int>(std::size(kQualityLabels)), 0,
+         "DLSS Super Resolution mode. Off bypasses DLSS; DLAA renders at native resolution; Quality through Ultra Performance render smaller and upscale."))
   {
     m_settings.qualityMode = currentQuality;
     m_needsRecreate        = true;

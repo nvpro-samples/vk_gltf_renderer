@@ -20,17 +20,17 @@
 /*-------------------------------------------------------------------------------------------------
 glTF material evaluator (local fork, originally derived from nvpro_core2/nvshaders/pbr_material_eval.h.slang).
 
-Samples the textures referenced by GltfShadeMaterial and returns a PbrMaterial struct for
-the BSDF functions. The input is glTF-specific (KHR_materials_* extensions, UV transforms,
-spec-gloss conversion); the output PbrMaterial is the generic BSDF interface defined in
-nvpro_core2.
+Samples the textures referenced by GltfShadeMaterial and returns the bsdf::Material of
+shaders/bsdf: the BSDF's inputs, and what goes with the material without being the BSDF
+(emission, opacity, occlusion, the volume medium). The input is glTF-specific
+(KHR_materials_* extensions, UV transforms, spec-gloss conversion).
 
-Design notes for the fork:
- - pbrMat is initialized with defaultPbrMaterial() (instead of being left uninitialized as
-   upstream) so gating out an extension block with MAT_EXT_* cannot leave PbrMaterial fields
-   undefined when downstream BSDF code reads them.
- - PbrMaterial and the BSDF interface still live in nvpro_core2; we keep including
-   nvshaders/pbr_material_types.h.slang.
+Design notes:
+ - mat starts as `bsdf::Material mat = {};`, the members' own defaults, so gating out an extension block with
+   MAT_EXT_* cannot leave a field undefined when downstream BSDF code reads it.
+ - The normal map and the anisotropy move the shading frame, and the coat normal is a world
+   vector until the frame is final: they are resolved at the end, with the dielectric F0, which
+   needs the indices of the two sides.
  - Extension-specific branches are wrapped in #if MAT_EXT_*. The matching field is only
    present on GltfShadeMaterial when the same flag is 1, so host and device must be built
    with consistent flags.
@@ -40,7 +40,7 @@ Design notes for the fork:
 #ifndef GLTF_MATERIAL_EVAL_H
 #define GLTF_MATERIAL_EVAL_H 1
 
-#include "nvshaders/pbr_material_types.h.slang"
+#include "bsdf/bsdf.h.slang"
 #include "gltf_scene_io.h.slang"
 #include "gltf_eval_config.h"
 
@@ -48,7 +48,7 @@ Design notes for the fork:
 # `MICROFACET_MIN_ROUGHNESS` Define
 > Minimum roughness for microfacet models.
 -------------------------------------------------------------------------------------------------*/
-#define MICROFACET_MIN_ROUGHNESS 0.0014142f
+#define MICROFACET_MIN_ROUGHNESS bsdf::kMinRoughness
 
 
 struct MeshState
@@ -138,6 +138,12 @@ bool isTexturePresent(uint16_t tinfo)
  * assumption. SceneVk marks those textures with eTexInfoTwoChannelSource; three-channel maps carry
  * an authored Z and are returned untouched.
  * -------------------------------------------------------------------------------------------------*/
+// The scale of a normal map: which = 0 for normalTexture, 1 for clearcoatNormalTexture (see GltfShadeMaterial::normalScales)
+float unpackNormalScale(uint normalScales, uint which)
+{
+  return f16tof32((normalScales >> (16u * which)) & 0xFFFFu);
+}
+
 float3 decodeTangentSpaceNormal(float3 normal_vector, in GltfTextureInfo textureInfo)
 {
   if((textureInfo.flags & TextureInfoFlagBits::eTexInfoTwoChannelSource) != 0)
@@ -190,7 +196,7 @@ float3 convertSGToMR(float3 diffuseColor, float3 specularColor, float glossiness
     baseColor = clamp(baseColor, 0.0f, 1.0f);
   }
 
-  float r   = 1.0f - glossiness;
+  float r = max(1.0f - glossiness, MICROFACET_MIN_ROUGHNESS);  // a glossiness of 1 is a perfect mirror: the GGX has no alpha 0
   roughness = float2(r * r);
 
   return baseColor;
@@ -198,15 +204,18 @@ float3 convertSGToMR(float3 diffuseColor, float3 specularColor, float glossiness
 #endif
 
 /*-------------------------------------------------------------------------------------------------
-# Function `evaluateMaterial`
-> From the incoming `material` and `mesh` info, return a `PbrMaterial` struct for the BSDF system.
+# Function `prepareMaterialCore`
+> The core glTF material at the hit: base color, metallic, roughness, occlusion, normal map, emission and opacity, and the
+> frame around the shading normal. Fills `mat`, which `evaluateMaterial` shares with the extensions; `N` is the shading normal.
 -------------------------------------------------------------------------------------------------*/
-PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Texture2D images[], SamplerState samplers[], GltfTextureInfo* texInfos)
+void prepareMaterialCore(in GltfShadeMaterial material,
+                         MeshState            state,
+                         Texture2D            images[],
+                         SamplerState         samplers[],
+                         GltfTextureInfo*     texInfos,
+                         inout bsdf::MaterialCore mat,
+                         out float3               N)
 {
-  // Start from a fully-initialized material so that gating out any extension with MAT_EXT_*
-  // cannot leave downstream BSDF reads undefined.
-  PbrMaterial pbrMat = defaultPbrMaterial();
-
 #if GLTF_USE_SPECULAR_GLOSSINESS
   // KHR_materials_pbrSpecularGlossiness (deprecated)
   if(material.pbrModel == PbrModel::ePbrModelSpecularGlossiness)
@@ -228,8 +237,8 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
       glossiness *= specularGlossinessSample.a;
     }
 
-    pbrMat.baseColor = convertSGToMR(diffuse.rgb, specular, glossiness, pbrMat.metallic, pbrMat.roughness);
-    pbrMat.opacity   = diffuse.a;
+    mat.baseColor = convertSGToMR(diffuse.rgb, specular, glossiness, mat.metallic, mat.alpha);
+    mat.opacity   = diffuse.a;
   }
   else
 #endif
@@ -240,8 +249,8 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
     {
       baseColor *= getTexture(images, samplers, texInfos[material.pbrBaseColorTexture], state.tc, state.texGrad);
     }
-    pbrMat.baseColor = baseColor.rgb;
-    pbrMat.opacity   = baseColor.a;
+    mat.baseColor = baseColor.rgb;
+    mat.opacity   = baseColor.a;
 
     float roughness = material.pbrRoughnessFactor;
     float metallic  = material.pbrMetallicFactor;
@@ -252,24 +261,20 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
       roughness *= metallicRoughnessSample.g;
       metallic *= metallicRoughnessSample.b;
     }
-    roughness        = max(roughness, MICROFACET_MIN_ROUGHNESS);
-    pbrMat.roughness = float2(roughness * roughness);
-    pbrMat.metallic  = clamp(metallic, 0.0F, 1.0F);
+    roughness    = max(roughness, MICROFACET_MIN_ROUGHNESS);
+    mat.alpha    = float2(roughness * roughness);
+    mat.metallic = clamp(metallic, 0.0F, 1.0F);
   }
 
-  pbrMat.occlusion = material.occlusionStrength;
+  mat.occlusion = material.occlusionStrength;
   if(isTexturePresent(material.occlusionTexture))
   {
-    float occlusion  = getTexture(images, samplers, texInfos[material.occlusionTexture], state.tc, state.texGrad).r;
-    pbrMat.occlusion = 1.0 + pbrMat.occlusion * (occlusion - 1.0);
+    float occlusion = getTexture(images, samplers, texInfos[material.occlusionTexture], state.tc, state.texGrad).r;
+    mat.occlusion   = 1.0 + mat.occlusion * (occlusion - 1.0);
   }
 
   // Normal Map
-  pbrMat.N                = state.N;
-  pbrMat.T                = state.T;
-  pbrMat.B                = state.B;
-  pbrMat.Ng               = state.Ng;
-  bool needsTangentUpdate = false;
+  N = state.N;
 
   if(isTexturePresent(material.normalTexture))
   {
@@ -277,28 +282,67 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
     float3          normal_vector = getTexture(images, samplers, normalTexInfo, state.tc, state.texGrad).xyz;
     normal_vector                 = normal_vector * 2.0F - 1.0F;
     normal_vector                 = decodeTangentSpaceNormal(normal_vector, normalTexInfo);
-    normal_vector *= float3(material.normalTextureScale, material.normalTextureScale, 1.0F);
-    float3x3 tbn       = float3x3(state.T, state.B, state.N);
-    pbrMat.N           = normalize(mul(normal_vector, tbn));
-    needsTangentUpdate = true;  // Mark that we need to update T and B due to normal perturbation
+    const float baseScale         = unpackNormalScale(material.normalScales, 0u);
+    normal_vector *= float3(baseScale, baseScale, 1.0F);
+    float3x3 tbn = float3x3(state.T, state.B, state.N);
+    N            = normalize(mul(normal_vector, tbn));
   }
 
   // Emissive term
-  pbrMat.emissive = material.emissiveFactor;
+  mat.emissive = material.emissiveFactor;
   if(isTexturePresent(material.emissiveTexture))
   {
-    pbrMat.emissive *= getTexture(images, samplers, texInfos[material.emissiveTexture], state.tc, state.texGrad).rgb;
+    mat.emissive *= getTexture(images, samplers, texInfos[material.emissiveTexture], state.tc, state.texGrad).rgb;
   }
-  pbrMat.emissive = max(float3(0.0F), pbrMat.emissive);
+  mat.emissive = max(float3(0.0F), mat.emissive);
+
+  mat.frame = bsdf::makeFrame(N, state.T);
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `evaluateMaterialCore`
+> From the incoming `material` and `mesh` info, return the `bsdf::MaterialCore` the core BSDF takes (bsdf::evaluateCore, bsdf::sampleCore):
+> the Khronos core PBR material alone, no extension is read.
+-------------------------------------------------------------------------------------------------*/
+bsdf::MaterialCore evaluateMaterialCore(in GltfShadeMaterial material, MeshState state, Texture2D images[], SamplerState samplers[], GltfTextureInfo* texInfos)
+{
+  bsdf::MaterialCore mat = {};
+  float3             N;
+  prepareMaterialCore(material, state, images, samplers, texInfos, mat, N);
+  return mat;
+}
+
+/*-------------------------------------------------------------------------------------------------
+# Function `evaluateMaterial`
+> From the incoming `material` and `mesh` info, return the `bsdf::Material` the BSDF takes.
+-------------------------------------------------------------------------------------------------*/
+bsdf::Material evaluateMaterial(in GltfShadeMaterial material, MeshState state, Texture2D images[], SamplerState samplers[], GltfTextureInfo* texInfos)
+{
+  // Start from a fully-initialized material so that gating out any extension with MAT_EXT_*
+  // cannot leave downstream BSDF reads undefined.
+  bsdf::Material mat = {};
+
+  // Resolved at the end, when the frame is final and the indices are known
+  float3 specularColor      = float3(1.0F);
+  float3 Nc                 = float3(0.0F, 0.0F, 1.0F);  // the clearcoat normal (world), the shading normal by default
+  float  clearcoatRoughness = 0.0F;
+  float  sheenRoughness     = 0.0F;
+  float3 transmissionColor = float3(1.0F);  // the tint of the specular BTDF: the material's baseColor
+
+  // The core part: base color, metallic-roughness, occlusion, normal map, emission, opacity and the frame (evaluateMaterialCore)
+  float3 N;
+  prepareMaterialCore(material, state, images, samplers, texInfos, mat.core, N);
+  float3 T = state.T;
+  float3 B = state.B;
 
 #if GLTF_USE_VOLUME
   // KHR_materials_volume  set before the IOR block so the thin-walled check
-  // (`pbrMat.thickness == 0`) drives the inside/outside IOR swap below. When GLTF_USE_VOLUME is
-  // gated out, pbrMat.thickness stays at defaultPbrMaterial()'s 0.0 default and the swap is
+  // (`mat.thickness == 0`) drives the inside/outside IOR swap below. When GLTF_USE_VOLUME is
+  // gated out, mat.thickness stays at its 0.0 default and the swap is
   // correctly disabled.
-  pbrMat.attenuationColor    = material.attenuationColor;
-  pbrMat.attenuationDistance = material.attenuationDistance;
-  pbrMat.thickness           = material.thicknessFactor;
+  mat.medium.attenuationColor    = material.attenuationColor;
+  mat.medium.attenuationDistance = material.attenuationDistance;
+  mat.thickness                  = material.thicknessFactor;
 #ifdef RASTER_PIPELINE
   // KHR_materials_volume: per-fragment thickness = thicknessFactor * thicknessTexture.g. It stands
   // in for the path length through the medium, which only the rasterizer cannot measure; a traced
@@ -306,7 +350,7 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
   // tracer must not let a zero texel turn a volume thin-walled.
   if(isTexturePresent(material.thicknessTexture))
   {
-    pbrMat.thickness *= getTexture(images, samplers, texInfos[material.thicknessTexture], state.tc, state.texGrad).g;
+    mat.thickness *= getTexture(images, samplers, texInfos[material.thicknessTexture], state.tc, state.texGrad).g;
   }
 #endif
 #endif
@@ -314,17 +358,16 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
 #if GLTF_USE_SPECULAR
   // KHR_materials_specular
   // https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular
-  pbrMat.specularColor = material.specularColorFactor;
+  specularColor = material.specularColorFactor;
   if(isTexturePresent(material.specularColorTexture))
   {
-    pbrMat.specularColor *=
-        getTexture(images, samplers, texInfos[material.specularColorTexture], state.tc, state.texGrad).rgb;
+    specularColor *= getTexture(images, samplers, texInfos[material.specularColorTexture], state.tc, state.texGrad).rgb;
   }
 
-  pbrMat.specular = material.specularFactor;
+  mat.f90 = material.specularFactor;  // the dielectric's F90; F0 follows from it once the indices are known
   if(isTexturePresent(material.specularTexture))
   {
-    pbrMat.specular *= getTexture(images, samplers, texInfos[material.specularTexture], state.tc, state.texGrad).a;
+    mat.f90 *= getTexture(images, samplers, texInfos[material.specularTexture], state.tc, state.texGrad).a;
   }
 #endif
 
@@ -337,20 +380,19 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
 #else
   float ior2 = 1.5F;  // glTF default IOR when KHR_materials_ior is gated out
 #endif
-  if(state.isInside && (pbrMat.thickness > 0.0f))
+  if(state.isInside && (mat.thickness > 0.0f))
   {
     ior1 = ior2;
     ior2 = 1.0F;
   }
-  pbrMat.ior1 = ior1;
-  pbrMat.ior2 = ior2;
+  mat.eta = float2(ior1, ior2);
 
 #if GLTF_USE_TRANSMISSION
   // KHR_materials_transmission
-  pbrMat.transmission = material.transmissionFactor;
+  mat.transmission = material.transmissionFactor;
   if(isTexturePresent(material.transmissionTexture))
   {
-    pbrMat.transmission *= getTexture(images, samplers, texInfos[material.transmissionTexture], state.tc, state.texGrad).r;
+    mat.transmission *= getTexture(images, samplers, texInfos[material.transmissionTexture], state.tc, state.texGrad).r;
   }
 #endif
 
@@ -359,35 +401,37 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
 
 #if GLTF_USE_CLEARCOAT
   // KHR_materials_clearcoat
-  pbrMat.clearcoat          = material.clearcoatFactor;
-  pbrMat.clearcoatRoughness = material.clearcoatRoughness;
-  pbrMat.Nc                 = pbrMat.N;
+  mat.clearcoat      = material.clearcoatFactor;
+  clearcoatRoughness = material.clearcoatRoughness;
+  Nc                 = state.N;  // the interpolated vertex normal: the base's normal map does not reach the coat
   if(isTexturePresent(material.clearcoatTexture))
   {
-    pbrMat.clearcoat *= getTexture(images, samplers, texInfos[material.clearcoatTexture], state.tc, state.texGrad).r;
+    mat.clearcoat *= getTexture(images, samplers, texInfos[material.clearcoatTexture], state.tc, state.texGrad).r;
   }
   if(isTexturePresent(material.clearcoatRoughnessTexture))
   {
-    pbrMat.clearcoatRoughness *=
+    clearcoatRoughness *=
         getTexture(images, samplers, texInfos[material.clearcoatRoughnessTexture], state.tc, state.texGrad).g;
   }
   if(isTexturePresent(material.clearcoatNormalTexture))
   {
-    float3x3        tbn           = float3x3(pbrMat.T, pbrMat.B, pbrMat.Nc);
+    float3x3 tbn = float3x3(state.T, state.B, state.N);  // the coat's map sits on the surface frame, as the base's does
     GltfTextureInfo normalTexInfo = texInfos[material.clearcoatNormalTexture];
     float3          normal_vector = getTexture(images, samplers, normalTexInfo, state.tc, state.texGrad).xyz;
     normal_vector                 = normal_vector * 2.0F - 1.0F;
     normal_vector                 = decodeTangentSpaceNormal(normal_vector, normalTexInfo);
-    pbrMat.Nc                     = normalize(mul(normal_vector, tbn));
+    const float coatScale         = unpackNormalScale(material.normalScales, 1u);
+    normal_vector *= float3(coatScale, coatScale, 1.0F);
+    Nc = normalize(mul(normal_vector, tbn));
   }
-  pbrMat.clearcoatRoughness = max(pbrMat.clearcoatRoughness, 0.001F);
+  clearcoatRoughness = max(clearcoatRoughness, 0.001F);
 #endif
 
 #if GLTF_USE_IRIDESCENCE
   // KHR_materials_iridescence
   float iridescence          = material.iridescenceFactor;
   float iridescenceThickness = material.iridescenceThicknessMaximum;
-  pbrMat.iridescenceIor      = material.iridescenceIor;
+  mat.iridescenceIor         = material.iridescenceIor;
   if(isTexturePresent(material.iridescenceTexture))
   {
     iridescence *= getTexture(images, samplers, texInfos[material.iridescenceTexture], state.tc, state.texGrad).x;
@@ -398,8 +442,8 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
         getTexture(images, samplers, texInfos[material.iridescenceThicknessTexture], state.tc, state.texGrad).y;
     iridescenceThickness = lerp(material.iridescenceThicknessMinimum, material.iridescenceThicknessMaximum, t);
   }
-  pbrMat.iridescence          = (iridescenceThickness > 0.0f) ? iridescence : 0.0f;
-  pbrMat.iridescenceThickness = iridescenceThickness;
+  mat.iridescence          = (iridescenceThickness > 0.0f) ? iridescence : 0.0f;
+  mat.iridescenceThickness = iridescenceThickness;
 #endif
 
 #if GLTF_USE_ANISOTROPY
@@ -419,7 +463,7 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
     }
 
     // Adjust the roughness to account for anisotropy.
-    pbrMat.roughness.x = lerp(pbrMat.roughness.y, 1.0f, anisotropyStrength * anisotropyStrength);
+    mat.core.alpha.x = lerp(mat.core.alpha.y, 1.0f, anisotropyStrength * anisotropyStrength);
 
     // Rotate the anisotropy direction in the tangent space.
     const float s       = material.anisotropyRotation.x;
@@ -428,63 +472,53 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
                                  c * anisotropyDirection.y - s * anisotropyDirection.x);
 
     // Update the tangent to be along the anisotropy direction in tangent space.
-    const float3 T_aniso = pbrMat.T * anisotropyDirection.x + pbrMat.B * anisotropyDirection.y;
-    pbrMat.T             = T_aniso;
-    needsTangentUpdate   = true;
+    const float3 T_aniso = T * anisotropyDirection.x + B * anisotropyDirection.y;
+    T                    = T_aniso;
   }
 #endif
 
-  // Perform tangent and bitangent updates if necessary
-  if(needsTangentUpdate)
-  {
-    // Ensure T, B, and N are orthonormal
-    pbrMat.B            = normalize(cross(pbrMat.N, pbrMat.T));
-    // Not sign(): it is 0 when the two bitangents are exactly perpendicular (which a normal-map texel
-    // can give), which zeroed B and made the normalize below NaN: a black pixel.
-    float bitangentSign = dot(state.B, pbrMat.B) < 0.0F ? -1.0F : 1.0F;
-    pbrMat.B            = pbrMat.B * bitangentSign;
-    pbrMat.T            = normalize(cross(pbrMat.B, pbrMat.N) * bitangentSign);
-  }
-
 #if GLTF_USE_SHEEN
   // KHR_materials_sheen
-  pbrMat.sheenColor = material.sheenColorFactor;
+  mat.sheenColor = material.sheenColorFactor;
   if(isTexturePresent(material.sheenColorTexture))
   {
     // sRGB texture
-    pbrMat.sheenColor *=
-        float3(getTexture(images, samplers, texInfos[material.sheenColorTexture], state.tc, state.texGrad).xyz);
+    mat.sheenColor *= float3(getTexture(images, samplers, texInfos[material.sheenColorTexture], state.tc, state.texGrad).xyz);
   }
 
-  pbrMat.sheenRoughness = material.sheenRoughnessFactor;
+  sheenRoughness = material.sheenRoughnessFactor;
   if(isTexturePresent(material.sheenRoughnessTexture))
   {
-    pbrMat.sheenRoughness *=
-        getTexture(images, samplers, texInfos[material.sheenRoughnessTexture], state.tc, state.texGrad).w;
+    sheenRoughness *= getTexture(images, samplers, texInfos[material.sheenRoughnessTexture], state.tc, state.texGrad).w;
   }
-  pbrMat.sheenRoughness = max(MICROFACET_MIN_ROUGHNESS, pbrMat.sheenRoughness);
+  sheenRoughness = max(MICROFACET_MIN_ROUGHNESS, sheenRoughness);
 #endif
 
 #if GLTF_USE_DISPERSION
   // KHR_materials_dispersion
-  pbrMat.dispersion = material.dispersion;
+  mat.dispersion = material.dispersion;
 #endif
 
 #if GLTF_USE_DIFFUSE_TRANSMISSION
   // KHR_materials_diffuse_transmission
-  pbrMat.diffuseTransmissionFactor = material.diffuseTransmissionFactor;
+  mat.diffuseTransmission = material.diffuseTransmissionFactor;
   if(isTexturePresent(material.diffuseTransmissionTexture))
   {
-    pbrMat.diffuseTransmissionFactor *=
+    mat.diffuseTransmission *=
         getTexture(images, samplers, texInfos[material.diffuseTransmissionTexture], state.tc, state.texGrad).a;
   }
-  pbrMat.diffuseTransmissionColorFactor = material.diffuseTransmissionColorFactor;
+  mat.diffuseTransmissionColor = material.diffuseTransmissionColorFactor;
   if(isTexturePresent(material.diffuseTransmissionColorTexture))
   {
-    pbrMat.diffuseTransmissionColorFactor *=
+    mat.diffuseTransmissionColor *=
         getTexture(images, samplers, texInfos[material.diffuseTransmissionColorTexture], state.tc, state.texGrad).rgb;
   }
 #endif
+
+  // The residual specular BTDF stays tinted by the material's own baseColor whatever the scatter block does to the diffuse color below
+  // (the spec: mix(specular_btdf * baseColor, scatter_bsdf(multiscatterColor, g), scatterStrength)).
+  transmissionColor = mat.core.baseColor;
+  mat.diffuseColor  = mat.core.baseColor;  // the scatter block below blends this one, not the base color the metal reads
 
 #if GLTF_USE_SCATTER
   // KHR_materials_scatter. Applied after diffuse transmission (the thin-walled mode overrides
@@ -516,19 +550,19 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
     // their size (dense subsurface), the visual difference is small"), so the raster preview
     // always takes the thin-walled branch and the volume branch is path-tracer only.
 #ifndef RASTER_PIPELINE
-    if(pbrMat.thickness > 0.0)
+    if(mat.thickness > 0.0)
     {
       // Volumetric mode (KHR_materials_volume, thickness > 0): split the attenuation coefficient
       // sigma_t into scattering (sigma_s) and absorption via the strength-scaled single-scatter
       // albedo. sigma_s drives the in-volume Henyey-Greenstein scattering in pathtrace_functions.
-      // sigma_t is volumeExtinctionCoefficient(), the same call the path tracer's medium makes
+      // sigma_t is bsdf::extinctionCoefficient(), the same call the path tracer's medium makes
       // (makeVolumeMedium) -- if the two drift, sigma_s no longer belongs to sigma_t.
       // CPU sanitizes attenuationDistance to FLT_MAX when the spec-invalid value 0 is present;
       // dividing by FLT_MAX gives ~0 extinction (= no attenuation), so no branch needed here.
-      float3 singleScatterAlbedo = multiToSingleScatterAlbedo(scatterStrength * multiscatterColor, g);
-      float3 attenuationCoef     = volumeExtinctionCoefficient(pbrMat.attenuationColor, pbrMat.attenuationDistance);
-      pbrMat.scatterCoefficient  = attenuationCoef * singleScatterAlbedo;
-      pbrMat.scatterAnisotropy   = g;  // consumed by the phase function; only meaningful with sigma_s
+      float3 singleScatterAlbedo    = multiToSingleScatterAlbedo(scatterStrength * multiscatterColor, g);
+      float3 attenuationCoef        = bsdf::extinctionCoefficient(mat.medium);
+      mat.medium.scatterCoefficient = attenuationCoef * singleScatterAlbedo;
+      mat.medium.scatterAnisotropy  = g;  // consumed by the phase function; only meaningful with sigma_s
     }
     else
 #endif  // !RASTER_PIPELINE
@@ -544,43 +578,37 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
       // scatterStrength` from the BTDF into the diffuse bucket reproduces the spec lobe weights
       // exactly, for any transmission and any g. Note both factors: without transmission the
       // extension must have no effect at all.
-      float scatterWeight = pbrMat.transmission * scatterStrength;  // energy moved to scatter_bsdf
+      float scatterWeight = mat.transmission * scatterStrength;  // energy moved to scatter_bsdf
       if(scatterWeight > 0.0)
       {
         // The diffuse bucket holds four shares: the material's own diffuse reflection and diffuse
         // transmission (untouched by scatter), plus the two halves of scatter_bsdf.
         float forwardFraction = 0.5 * (1.0 + g);
-        float baseDiffuse     = 1.0 - pbrMat.transmission;         // base, untouched by scatter
-        float baseDtFactor    = pbrMat.diffuseTransmissionFactor;  // 0 unless KHR_materials_diffuse_transmission
+        float baseDiffuse     = 1.0 - mat.transmission;   // base, untouched by scatter
+        float baseDtFactor    = mat.diffuseTransmission;  // 0 unless KHR_materials_diffuse_transmission
         float baseTransWeight = baseDiffuse * baseDtFactor;
         float baseReflWeight  = baseDiffuse * (1.0 - baseDtFactor);
         float forwardWeight   = scatterWeight * forwardFraction;
         float backwardWeight  = scatterWeight - forwardWeight;
         float diffuseWeight   = baseDiffuse + scatterWeight;  // the four shares; >= scatterWeight > 0
 
-        pbrMat.transmission -= scatterWeight;  // = transmission * (1 - scatterStrength)
+        mat.transmission -= scatterWeight;  // = transmission * (1 - scatterStrength)
 
         // Split the bucket. Note this is the forward share *of the bucket*, not the anisotropy's
         // forward fraction: the bucket also carries the untouched base, so it has to be normalised
         // by the bucket's own weight. (Using the bare fraction is only right at transmission = 1.)
-        pbrMat.diffuseTransmissionFactor = (baseTransWeight + forwardWeight) / diffuseWeight;
+        mat.diffuseTransmission = (baseTransWeight + forwardWeight) / diffuseWeight;
 
         // Each of the two diffuse lobes now carries contributions the spec colors differently, so
         // each takes the energy-weighted average of its own two shares. Both shares of a lobe have
         // the same Lambertian shape, so averaging their colors is exact, not an approximation.
-        float3 diffuseBaseColor               = pbrMat.baseColor;
-        pbrMat.diffuseTransmissionColorFactor = lerp(pbrMat.diffuseTransmissionColorFactor, multiscatterColor,
-                                                     forwardWeight / max(baseTransWeight + forwardWeight, 1e-6));
-        pbrMat.baseColor = lerp(diffuseBaseColor, multiscatterColor, backwardWeight / max(baseReflWeight + backwardWeight, 1e-6));
-
-        // ...but baseColor also tints the residual specular BTDF, which the spec leaves at the
-        // material's baseColor. transmissionTint cancels the blend back out for that lobe alone
-        // (the BSDF tints it by `baseColor * transmissionTint`), and the product is bounded by
-        // baseColor so it can never add energy. It degrades in one corner: at transmission = 1 with
-        // a multiscatterColor channel of exactly 0, the blended color is 0 in that channel and a
-        // multiplier cannot recover baseColor from it, so the residual BTDF loses that channel.
-        pbrMat.transmissionTint =
-            (pbrMat.transmission > 0.0) ? diffuseBaseColor / max(pbrMat.baseColor, float3(1e-4)) : float3(1.0);
+        float3 diffuseBaseColor = mat.diffuseColor;
+        mat.diffuseTransmissionColor =
+            lerp(mat.diffuseTransmissionColor, multiscatterColor, forwardWeight / max(baseTransWeight + forwardWeight, 1e-6));
+        mat.diffuseColor =
+            lerp(diffuseBaseColor, multiscatterColor, backwardWeight / max(baseReflWeight + backwardWeight, 1e-6));
+        // The diffuse reflection has its own color now; the metal keeps the base color, and the residual specular BTDF keeps the material's
+        // own baseColor in `transmissionColor` (set before this block), which the BSDF reads directly.
       }
     }
   }
@@ -588,18 +616,37 @@ PbrMaterial evaluateMaterial(in GltfShadeMaterial material, MeshState state, Tex
 
 #if GLTF_USE_RETROREFLECTION
   // KHR_materials_retroreflection (MRM, Portsmouth et al. 2026)
-  pbrMat.retroreflection = material.retroreflectionFactor;
+  mat.retroreflection = material.retroreflectionFactor;
   if(isTexturePresent(material.retroreflectionTexture))
   {
-    pbrMat.retroreflection *=
+    mat.retroreflection *=
         getTexture(images, samplers, texInfos[material.retroreflectionTexture], state.tc, state.texGrad).r;
   }
 #endif
 
-  return pbrMat;
+  // The frame is final: the anisotropy direction is its tangent, and the coat normal goes to it. The mesh's tangent is
+  // not necessarily perpendicular to the normal (interpolation, non-uniform instance scale), and every lobe needs an
+  // orthonormal frame: setFrame makes it one.
+  bsdf::setFrame(mat, N, T, Nc);
+
+  // The dielectric: F0 of the interface between the two sides (the same from either side; an index of 0 is the infinite
+  // one of KHR_materials_ior, whose Fresnel term is 1), scaled and tinted by KHR_materials_specular; F90 is `specular`
+  const float etaRatio = (mat.eta.x > 0.0F) ? mat.eta.y / mat.eta.x : 0.0F;
+  mat.f0               = min(float3(bsdf::dielectricF0(etaRatio)) * specularColor, float3(1.0F)) * mat.f90;
+  mat.specularColor = specularColor;  // as authored, for the debug view: f0 above cannot give it back where F0 or the factor is 0
+
+  mat.alphaCoat         = clearcoatRoughness * clearcoatRoughness;
+  mat.alphaSheen        = sheenRoughness * sheenRoughness;
+  mat.transmissionColor = transmissionColor;
+  return mat;
 }
 
-PbrMaterial evaluateMaterial(uint materialIndex, MeshState state, Texture2D images[], SamplerState samplers[], GltfTextureInfo* texInfos, GltfShadeMaterial* materials)
+bsdf::Material evaluateMaterial(uint               materialIndex,
+                                MeshState          state,
+                                Texture2D          images[],
+                                SamplerState       samplers[],
+                                GltfTextureInfo*   texInfos,
+                                GltfShadeMaterial* materials)
 {
   return evaluateMaterial(materials[materialIndex], state, images, samplers, texInfos);
 }

@@ -126,7 +126,7 @@ std::vector<int> climb(GpuMs gpuMs, double targetMs, int frames, int lag = 0)
   for(int frame = 1; frame < frames; frame++)
   {
     const int timed = counts[std::max(int(counts.size()) - 1 - lag, 0)];
-    counts.push_back(control.update(counts.back(), gpuMs(timed), targetMs, 1, 1024));
+    counts.push_back(control.update(counts.back(), gpuMs(timed), 0.0, targetMs, 1, 1024));
   }
   return counts;
 }
@@ -157,10 +157,10 @@ TEST(SampleSchedule, FrameRateHoldsThroughTimingNoise)
 {
   sample_schedule::FrameRateControl control;
   int                               samples = 20;
-  samples                                   = control.update(samples, 25.0, 30.0, 1, 1024);  // reached: 0.83 x target
+  samples = control.update(samples, 25.0, 0.0, 30.0, 1, 1024);  // reached: 0.83 x target
   ASSERT_TRUE(control.held());
   for(double ms : {19.0, 22.0, 30.0, 18.0, 32.0})  // a held count does not climb on a fast frame
-    samples = control.update(samples, ms, 30.0, 1, 1024);
+    samples = control.update(samples, ms, 0.0, 30.0, 1, 1024);
   EXPECT_EQ(samples, 20);
 }
 
@@ -168,10 +168,10 @@ TEST(SampleSchedule, FrameRateStepsDownUnderLoad)
 {
   sample_schedule::FrameRateControl control;
   int                               samples = 20;
-  samples                                   = control.update(samples, 25.0, 30.0, 1, 1024);
-  samples = control.update(samples, 40.0, 30.0, 1, 1024);  // another application took the GPU
+  samples                                   = control.update(samples, 25.0, 0.0, 30.0, 1, 1024);
+  samples = control.update(samples, 40.0, 0.0, 30.0, 1, 1024);  // another application took the GPU
   EXPECT_EQ(samples, 19);
-  samples = control.update(samples, 31.0, 30.0, 1, 1024);
+  samples = control.update(samples, 31.0, 0.0, 30.0, 1, 1024);
   EXPECT_EQ(samples, 19);
 }
 
@@ -179,4 +179,26 @@ TEST(SampleSchedule, FrameRateStaysInRange)
 {
   EXPECT_EQ(climb([](int) { return 0.01; }, 30.0, 40).back(), 40);  // still climbing, one a frame
   EXPECT_EQ(climb([](int) { return 100.0; }, 30.0, 10).back(), 1);  // never under one
+}
+
+TEST(SampleSchedule, FrameRateFollowsTheFrameTimeWhenTheGpuTimeIsStale)
+{
+  // A close-up after a far view: the profiler still reports the far view's 2 ms, but the frames take
+  // 80 ms. The count goes down by the wall clock, in one step, and stays
+  sample_schedule::FrameRateControl control;
+  int                               samples = control.update(1, 2.0, 0.0, 33.0, 1, 1024);
+  EXPECT_EQ(samples, 2);
+  samples = control.update(samples, 2.0, 80.0, 33.0, 1, 1024);
+  EXPECT_EQ(samples, 1);
+  samples = control.update(8, 2.0, 80.0, 33.0, 1, 1024);
+  EXPECT_EQ(samples, 3);
+  EXPECT_TRUE(control.held());
+}
+
+TEST(SampleSchedule, FrameRateDoesNotClimbOnASlowFrameAtTheMinimum)
+{
+  // One sample already takes 80 ms, the GPU time is stale and low: no sample is added, and it holds
+  sample_schedule::FrameRateControl control;
+  EXPECT_EQ(control.update(1, 2.0, 80.0, 33.0, 1, 1024), 1);
+  EXPECT_TRUE(control.held());
 }

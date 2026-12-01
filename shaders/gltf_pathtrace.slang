@@ -71,11 +71,10 @@ static bool doDebug = false;
 // NVSHADERS are under: https://github.com/nvpro-samples/nvpro_core2/tree/main/nvshaders
 #include "nvshaders/functions.h.slang"
 #include "nvshaders/random.h.slang"
-#include "nvshaders/bsdf_types.h.slang"
-#include "nvshaders/bsdf_functions.h.slang"
+#include "bsdf/bsdf_sample.h.slang"
+#include "bsdf/bsdf_tables.h.slang"
 #include "nvshaders/hdr_env_sampling.h.slang"
 #include "nvshaders/light_contrib.h.slang"
-#include "nvshaders/pbr_ggx_microfacet.h.slang"
 #include "nvshaders/ray_utils.h.slang"
 #include "nvshaders/sample_blur.h.slang"
 #if WIREFRAME
@@ -132,6 +131,172 @@ float3 evalPhysicalSkyBackground(float3 worldDir, SceneFrameInfo* frameInfo)
 #if USE_CAUSTICS
 #include "caustics.h.slang"
 #endif
+
+//-----------------------------------------------------------------------
+// The infinite plane: its material, and the shadow catcher. Returns eSurfaceHit when the plane is
+// shaded as a surface like any other (mat is its material), anything else ends the bounce here.
+//-----------------------------------------------------------------------
+PathStepResult shadeInfinitePlane(IRaytracer          raytracer,
+                                  HitState            hit,
+                                  HitPayload          payload,
+                                  float               worldFoot,
+                                  bool                firstRay,
+                                  inout RayDesc       ray,
+                                  inout PathTracerState pt,
+                                  inout uint          seed,
+                                  out bsdf::Material  mat)
+{
+  SceneFrameInfo* frameInfo = pushConst.frameInfo;
+  mat = bsdf::makeMaterial(frameInfo->infinitePlaneBaseColor, frameInfo->infinitePlaneMetallic,
+                           frameInfo->infinitePlaneRoughness, hit.nrm);
+
+  // Shadow catcher: invisible plane that shows only shadows for compositing
+  if(!hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneInfinitePlaneShadowCatcher))
+    return PathStepResult.eSurfaceHit;
+
+  // The medium in front of the plane, as for a mesh: the ray may scatter before
+  // it reaches the catcher, and the catcher's shadow ray starts in that medium.
+  PathStepResult volumeStep = processVolumeSegment(raytracer, payload.hitT, ray, pt, seed);
+  if(volumeStep != PathStepResult.eSurfaceHit)
+    return volumeStep;
+  float3 shadowExtinction = float3(0.0F);
+#if GLTF_USE_VOLUME
+  shadowExtinction = volumeExtinction(pt.volumeMedium);
+#endif
+
+  // Propagate cone through plane bounce before potential early continue from shadow-catcher path.
+  pt.cone.width = worldFoot;
+  // What the catcher shows is the environment behind it, which already carries the whole
+  // atmosphere; aerial perspective at the plane would haze it a second time.
+  if(firstRay)
+    pt.firstHitHazed = false;
+  bool continuePath = handleShadowCatcher(raytracer, hit, mat, ray, pt.radiance, pt.throughput, pt.lastSamplePdf, seed,
+                                          ptIsInside(pt), shadowExtinction, frameInfo);
+  if(!continuePath)
+    return PathStepResult.eBreak;        // Catch the shadow
+  return PathStepResult.eEarlyContinue;  // Continue the path tracing from the infinite plane, missed the shadow catcher path
+}
+
+//-----------------------------------------------------------------------
+// What the camera ray's first hit records besides its light: the position (NDC depth, picking)
+// always, and the denoiser guides (motion, albedo, normal, roughness) when a denoiser reads them.
+//-----------------------------------------------------------------------
+void captureFirstHit(HitState              hit,
+                     bsdf::Material        mat,
+                     RayDesc               ray,
+                     HitPayload            payload,
+                     GltfRenderNode        renderNode,
+                     bool                  hitInfinitePlane,
+                     int                   materialIndex,
+                     inout PathTracerState pt)
+{
+  // Always record the first hit position; drives the NDC depth output used by
+  // selection/picking, independent of the denoisers.
+  pt.firstHitPos = hit.pos;
+
+#if USE_GUIDE_SHADER
+  if(!ptGuideActive())
+    return;
+
+  // #DLSS instance motion - Previous-frame world position of this surface point.
+  pt.firstHitPosPrev = hit.pos;
+  if(!hitInfinitePlane && pushConst.prevRenderNodeObjectToWorld != nullptr)
+  {
+    float3 objPos      = mul(float4(hit.pos, 1.0), renderNode.worldToObject).xyz;
+    pt.firstHitPosPrev = mul(float4(objPos, 1.0), pushConst.prevRenderNodeObjectToWorld[payload.rnodeID]).xyz;
+  }
+
+  // Base-color guide albedo (shared by DLSS and the other denoisers). Stored temporarily, written at end to
+  // reduce live state.
+  float3 guideAlbedo = mat.core.baseColor.xyz;
+#if USE_DLSS_SHADER
+  if(ptDlssActive())
+  {
+    // #DLSS specular guide - specular albedo + clear-glass albedo refinement. DLSS-only quality
+    // path; the other denoisers need neither, so it is compiled out of their variant.
+    // KHR_materials_specular: dielectric_f0 = min(f0_from_ior * specularColor, 1.0) * specular, in the material
+    float3 specularAlbedo = EnvBRDFApprox2(mat.f0, mat.core.alpha.x, dot(mat.core.frame.N, ray.Direction));
+    float3 guideNormal    = mat.core.frame.N;
+    float  guideRoughness = mat.core.alpha.x;
+    if(USE_DLSS_TRANSP == 1 && !hasFlag(pushConst.flags, PathtracerFlags::ePtDenoiserGuides) && dlssIsClearGlass(mat))
+    {
+      // #DLSS primary surface replacement: describe what is seen through the glass. The albedo
+      // keeps the glass's Fresnel share; depth and motion come from the replaced surface.
+      DlssGlassPsr psr   = dlssTraceClearGlass(mat, hit, ray.Direction, ptIsInside(pt));
+      float        ndotv = saturate(dot(mat.core.frame.N, -ray.Direction));
+      float fresnel = bsdf::schlick(bsdf::dielectricF0((mat.eta.y > 0.0f) ? (mat.eta.y / mat.eta.x) : 1.5f), 1.0f, ndotv);
+      guideAlbedo   = dlssEnforceMinAlbedo(lerp(psr.albedo, mat.core.baseColor.xyz, fresnel), specularAlbedo);
+      if(psr.valid)
+      {
+        guideNormal        = psr.normal;
+        guideRoughness     = psr.roughness;
+        pt.guide.psrValid  = true;
+        pt.guide.psrPos    = hit.pos + ray.Direction * psr.pathLength;
+        pt.firstHitPosPrev = pt.guide.psrPos + psr.posDelta;
+      }
+    }
+    pt.guide.specularAlbedo = float16_t3(specularAlbedo);
+#if MAT_EXT_DLSS_NR
+    if(materialIndex >= 0)
+      pt.guide.nrMask = float16_t4(pushConst.gltfScene->materials[materialIndex].nrMask);
+#endif  // MAT_EXT_DLSS_NR
+    pt.guide.normalRoughness = float16_t4(float16_t3(guideNormal), float16_t(guideRoughness));
+  }
+  else
+#endif  // USE_DLSS_SHADER
+  {
+    pt.guide.normalRoughness = float16_t4(float16_t3(mat.core.frame.N), float16_t(mat.core.alpha.x));
+  }
+  pt.guide.albedo = float16_t3(guideAlbedo);
+#endif  // USE_GUIDE_SHADER
+}
+
+#if USE_VISUALIZE
+//-----------------------------------------------------------------------
+// Debug visualization (Visualization != eRendered). Returns true when the camera ray's hit shows a
+// flat debug color and the path ends; the clay mode, and every later bounce, go on shading.
+//-----------------------------------------------------------------------
+bool applyDebugVisualization(inout bsdf::Material  mat,
+                             HitState              hit,
+                             HitPayload            payload,
+                             bool                  hitInfinitePlane,
+                             int                   materialIndex,
+                             float                 worldFoot,
+                             bool                  firstRay,
+                             inout PathTracerState pt)
+{
+  SceneFrameInfo* frameInfo = pushConst.frameInfo;
+  if(frameInfo->visualization == Visualization::eRendered)
+    return false;
+
+  float3 vizColor;
+  // Only the Opacity Micromap view reads the micromap buffers; the infinite plane has no micromap.
+  OmmDebugInfo omm = ommNone();
+  if(frameInfo->visualization == Visualization::eOpacityMicromap && !hitInfinitePlane)
+  {
+    omm = ommDebugInfo(pushConst.gltfScene->ommPrimitives, payload.rprimID, payload.primitiveID,
+                       float3(1.0 - payload.bary.x - payload.bary.y, payload.bary.x, payload.bary.y), payload.ommUnknown);
+  }
+  VisualizationResult vizResult =
+      applyVisualization(mat, hit, frameInfo->visualization, payload.rprimID, payload.primitiveID, omm, vizColor);
+  if(frameInfo->visualization == Visualization::eTextureIsolate)
+  {
+    TextureIsolateHit isolateHit;
+    isolateHit.materialIndex = hitInfinitePlane ? -1 : materialIndex;
+    isolateHit.tc            = hit.uv;
+    isolateHit.texGrad       = worldFoot * hit.texelDensity * pushConst.texGradScale;
+    vizResult = applyTextureIsolate(allImages, allSamplers, pushConst.gltfScene->textureInfos, isolateHit, frameInfo->isolate, vizColor);
+  }
+  if(vizResult == VisualizationResult::eColorOverride && firstRay)
+  {
+    pt.radiance.xyz = vizColor;
+    // A flat debug color is the value itself: the air between the eye and the surface would tint it
+    pt.firstHitHazed = false;
+    return true;
+  }
+  return false;
+}
+#endif  // USE_VISUALIZE
 
 //-----------------------------------------------------------------------
 // PATH TRACE ONE BOUNCE
@@ -249,7 +414,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     GltfShadeMaterial* materials     = pushConst.gltfScene->materials;
     GltfTextureInfo*   texInfos      = pushConst.gltfScene->textureInfos;
     int                materialIndex = -1;
-    PbrMaterial        pbrMat;
+    bsdf::Material     mat;
 
     // Compute the ray-cone footprint at the hit point which is used to compute the texture-LOD gradient
     float worldFoot = rayConeWorldFootprint(pt.cone, payload.hitT, hit.geonrm, -ray.Direction);
@@ -259,35 +424,9 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     //-----------------------------------------------------------------------
     if(hitInfinitePlane)
     {
-      // Replaced the material at the hit point with the infinite plane material
-      pbrMat = defaultPbrMaterial(frameInfo->infinitePlaneBaseColor, frameInfo->infinitePlaneMetallic,
-                                  frameInfo->infinitePlaneRoughness, hit.nrm, hit.nrm);
-
-      // Shadow catcher: invisible plane that shows only shadows for compositing
-      if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneInfinitePlaneShadowCatcher))
-      {
-        // The medium in front of the plane, as for a mesh (see below): the ray may scatter before
-        // it reaches the catcher, and the catcher's shadow ray starts in that medium.
-        PathStepResult volumeStep = processVolumeSegment(raytracer, payload.hitT, ray, pt, seed);
-        if(volumeStep != PathStepResult.eOutOfVolume)
-          return volumeStep;
-        float3 shadowExtinction = float3(0.0F);
-#if GLTF_USE_VOLUME
-        shadowExtinction = volumeExtinction(pt.volumeMedium);
-#endif
-
-        // Propagate cone through plane bounce before potential early continue from shadow-catcher path.
-        pt.cone.width = worldFoot;
-        // What the catcher shows is the environment behind it, which already carries the whole
-        // atmosphere; aerial perspective at the plane would haze it a second time.
-        if(firstRay)
-          pt.firstHitHazed = false;
-        bool continuePath = handleShadowCatcher(raytracer, hit, pbrMat, ray, pt.radiance, pt.throughput,
-                                                pt.lastSamplePdf, seed, ptIsInside(pt), shadowExtinction, frameInfo);
-        if(!continuePath)
-          return PathStepResult.eBreak;  // Catch the shadow
-        return PathStepResult.eEarlyContinue;  // Continue the path tracing from the infinite plane, missed the shadow catcher path
-      }
+      const PathStepResult planeStep = shadeInfinitePlane(raytracer, hit, payload, worldFoot, firstRay, ray, pt, seed, mat);
+      if(planeStep != PathStepResult.eSurfaceHit)
+        return planeStep;
     }
     //-----------------------------------------------------------------------
     // Hitting the mesh
@@ -301,7 +440,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
       float     texGrad = worldFoot * hit.texelDensity * pushConst.texGradScale;
       MeshState mesh    = MeshState(hit.nrm, hit.tangent, hit.bitangent, hit.geonrm, hit.uv, ptIsInside(pt), texGrad);
       mesh.baseColorVertexMul = hit.color;
-      pbrMat                  = evaluateMaterial(materialIndex, mesh, allImages, allSamplers, texInfos, materials);
+      mat                     = evaluateMaterial(materialIndex, mesh, allImages, allSamplers, texInfos, materials);
 
 #if WIREFRAME
       // Wireframe is only used for the camera-visible surface, so compute it once here on the
@@ -331,80 +470,17 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     // First-hit captures (NDC-depth always; denoiser guide buffers when on).
     //-----------------------------------------------------------------------
     if(firstRay)
-    {
-      // Always record the first hit position; drives the NDC depth output used by
-      // selection/picking, independent of the denoisers.
-      pt.firstHitPos = hit.pos;
-
-#if USE_GUIDE_SHADER
-      if(ptGuideActive())
-      {
-        // #DLSS instance motion - Previous-frame world position of this surface point.
-        pt.firstHitPosPrev = hit.pos;
-        if(!hitInfinitePlane && pushConst.prevRenderNodeObjectToWorld != nullptr)
-        {
-          float3 objPos      = mul(float4(hit.pos, 1.0), renderNode.worldToObject).xyz;
-          pt.firstHitPosPrev = mul(float4(objPos, 1.0), pushConst.prevRenderNodeObjectToWorld[payload.rnodeID]).xyz;
-        }
-
-        // Base-color guide albedo (shared by DLSS and the other denoisers). Stored temporarily, written at end to
-        // reduce live state.
-        float3 guideAlbedo = pbrMat.baseColor.xyz;
-#if USE_DLSS_SHADER
-        if(ptDlssActive())
-        {
-          // #DLSS specular guide - specular albedo + clear-glass albedo refinement. DLSS-only quality
-          // path; the other denoisers need neither, so it is compiled out of their variant.
-          // Apply KHR_materials_specular energy conservation clamping for DLSS guide buffer
-          // Spec formula: dielectric_f0 = min(f0_from_ior * specularColor, 1.0) * specular
-          float  f0_from_ior          = pow((pbrMat.ior2 - pbrMat.ior1) / (pbrMat.ior2 + pbrMat.ior1), 2.0F);
-          float3 specularColorClamped = min(f0_from_ior * pbrMat.specularColor, float3(1.0F));
-          float3 specularAlbedo = EnvBRDFApprox2(specularColorClamped, pbrMat.roughness.x, dot(pbrMat.N, ray.Direction));
-          float3 guideNormal    = pbrMat.N;
-          float  guideRoughness = pbrMat.roughness.x;
-          if(USE_DLSS_TRANSP == 1 && !hasFlag(pushConst.flags, PathtracerFlags::ePtDenoiserGuides) && dlssIsClearGlass(pbrMat))
-          {
-            // #DLSS primary surface replacement: describe what is seen through the glass. The albedo
-            // keeps the glass's Fresnel share; depth and motion come from the replaced surface.
-            DlssGlassPsr psr     = dlssTraceClearGlass(pbrMat, hit, ray.Direction, ptIsInside(pt));
-            float        ndotv   = saturate(dot(pbrMat.N, -ray.Direction));
-            float        fresnel = schlickFresnel((pbrMat.ior2 > 0.0f) ? (pbrMat.ior2 / pbrMat.ior1) : 1.5f, ndotv);
-            guideAlbedo = dlssEnforceMinAlbedo(lerp(psr.albedo, pbrMat.baseColor.xyz, fresnel), specularAlbedo);
-            if(psr.valid)
-            {
-              guideNormal        = psr.normal;
-              guideRoughness     = psr.roughness;
-              pt.guide.psrValid  = true;
-              pt.guide.psrPos    = hit.pos + ray.Direction * psr.pathLength;
-              pt.firstHitPosPrev = pt.guide.psrPos + psr.posDelta;
-            }
-          }
-          pt.guide.specularAlbedo = float16_t3(specularAlbedo);
-#if MAT_EXT_DLSS_NR
-          if(materialIndex >= 0)
-            pt.guide.nrMask = float16_t4(materials[materialIndex].nrMask);
-#endif  // MAT_EXT_DLSS_NR
-          pt.guide.normalRoughness = float16_t4(float16_t3(guideNormal), float16_t(guideRoughness));
-        }
-        else
-#endif  // USE_DLSS_SHADER
-        {
-          pt.guide.normalRoughness = float16_t4(float16_t3(pbrMat.N), float16_t(pbrMat.roughness.x));
-        }
-        pt.guide.albedo = float16_t3(guideAlbedo);
-      }  // ptGuideActive()
-#endif  // USE_GUIDE_SHADER
-    }
+      captureFirstHit(hit, mat, ray, payload, renderNode, hitInfinitePlane, materialIndex, pt);
 
 #if USE_CAUSTICS
     // Classified before the roughness clamp below, which would make a path's glass look rough once it
     // has left a rough surface; the photons see the material as authored
-    const bool causticCaster = !hitInfinitePlane && isCausticCaster(pbrMat);
+    const bool causticCaster = !hitInfinitePlane && isCausticCaster(mat);
 #endif
 
     // Keep track of the maximum roughness to prevent firefly artifacts by forcing subsequent bounces to be at least as rough
-    pt.maxRoughness  = max(pbrMat.roughness, pt.maxRoughness);
-    pbrMat.roughness = pt.maxRoughness;
+    pt.maxRoughness = max(mat.core.alpha, pt.maxRoughness);
+    mat.core.alpha  = pt.maxRoughness;
 
     //-----------------------------------------------------------------------
     // Visualization override (Debug mode)
@@ -413,27 +489,8 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     // Debug-only; compiled out of the normal render path (USE_VISUALIZE, set by the host when the
     // visualization mode is not eRendered).
 #if USE_VISUALIZE
-    if(frameInfo->visualization != Visualization::eRendered)
-    {
-      float3              vizColor;
-      VisualizationResult vizResult = applyVisualization(pbrMat, hit, frameInfo->visualization, payload.rprimID,
-                                                         payload.primitiveID, payload.ommUnknown ? 1 : 0, vizColor);
-      if(frameInfo->visualization == Visualization::eTextureIsolate)
-      {
-        TextureIsolateHit isolateHit;
-        isolateHit.materialIndex = hitInfinitePlane ? -1 : materialIndex;
-        isolateHit.tc            = hit.uv;
-        isolateHit.texGrad       = worldFoot * hit.texelDensity * pushConst.texGradScale;
-        vizResult = applyTextureIsolate(allImages, allSamplers, texInfos, isolateHit, frameInfo->isolate, vizColor);
-      }
-      if(vizResult == VisualizationResult::eColorOverride && firstRay)
-      {
-        pt.radiance.xyz = vizColor;
-        // A flat debug color is the value itself: the air between the eye and the surface would tint it
-        pt.firstHitHazed = false;
-        return PathStepResult.eBreak;
-      }
-    }
+    if(applyDebugVisualization(mat, hit, payload, hitInfinitePlane, materialIndex, worldFoot, firstRay, pt))
+      return PathStepResult.eBreak;
 #endif
 
     //-----------------------------------------------------------------------
@@ -442,7 +499,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     // Before anything the surface gives: the ray may scatter on its way and never reach it, and what
     // does reach it -- its emission included -- comes through the medium's transmittance.
     PathStepResult volumeStep = processVolumeSegment(raytracer, payload.hitT, ray, pt, seed);
-    if(volumeStep != PathStepResult.eOutOfVolume)
+    if(volumeStep != PathStepResult.eSurfaceHit)
       return volumeStep;  // Skip the surface bounce if the ray is still in the volume (ray is scattered)
 
     //-----------------------------------------------------------------------
@@ -454,20 +511,20 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
 #if USE_CAUSTICS
     pathCovered = causticCovered(pt) && !hitInfinitePlane;
 #endif
-    if(!pathCovered && any(pbrMat.emissive > float3(0.0)))
+    if(!pathCovered && any(mat.core.emissive > float3(0.0)))
     {
       float emissiveMis = 1.0;
       if(!hitInfinitePlane)
       {
         // Power-weighted MIS pdf needs only the emitter's list radiance, its geometric normal, and
         // W_total (the area cancels) -- no per-triangle lookup. The list radiance is the constant
-        // factor (emissiveFactor * strength), NOT the texture-modulated pbrMat.emissive: the light
+        // factor (emissiveFactor * strength), NOT the texture-modulated mat.core.emissive: the light
         // sampler selects triangles by the factor alone, so the pdf must too or the MIS weights
         // of the two techniques no longer sum to 1.
         emissiveMis = computeEmitterHitMisWeight(pt.lastSamplePdf, materials[materialIndex].emissiveFactor, hit.geonrm,
                                                  ray.Direction, payload.hitT);
       }
-      pt.radiance += emissiveMis * pbrMat.emissive * pt.throughput;
+      pt.radiance += emissiveMis * mat.core.emissive * pt.throughput;
     }
 
     //-----------------------------------------------------------------------
@@ -476,7 +533,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
 #if GLTF_USE_UNLIT
     if(materialIndex >= 0 && materials[materialIndex].unlit > 0)
     {
-      pt.radiance += pbrMat.baseColor;
+      pt.radiance += mat.core.baseColor;
       return PathStepResult.eBreak;
     }
 #endif
@@ -489,7 +546,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     if(causticGathers)
     {
       // A gather that is not finite would poison the pixel's running average for good
-      const float3 gathered = pt.throughput * causticGather(hit, pbrMat, -ray.Direction, seed);
+      const float3 gathered = pt.throughput * causticGather(hit, mat, -ray.Direction, seed);
       if(all(isfinite(gathered)))
         pt.causticRadiance += gathered;
     }
@@ -504,14 +561,51 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     // Sampling the lights
     // - Get the light contribution from one light source or the HDR environment
     //-----------------------------------------------------------------------
+#if GLTF_USE_DISPERSION
+    // Dispersion: the wavelength the path carries or, for a path that reaches dispersive glass without one, a wavelength sampled
+    // for this hit, which the view, the next-event evaluation and the BSDF sample below share. It comes first because the view reads
+    // it: the transmitted share wT (the Fresnel's total internal reflection test) uses the indices at the wavelength, so a view built
+    // before it would zero wT for a dispersed ray that can leave the glass. The transmission lobe takes the weight of the
+    // wavelength as a tint, so the lobe carries it in both; the path keeps the wavelength only if the sample refracts into the
+    // glass (below), a reflection off the surface stays white. Thin-walled transmission does not bend the ray: no wavelength.
+    mat.wavelength               = pt.wavelength;
+    const bool proposeWavelength = bsdf::needsWavelength(mat, pt.wavelength);
+    if(proposeWavelength)
+      bsdf::takeWavelength(mat, rand(seed));
+#endif
+
+    // The tables the BSDF reads at this view: the GGX albedo (multiple scattering) and the Charlie sheen albedo
+    // (KHR_materials_sheen). The rasterizer bakes both into the shared texturesHdr array.
+#if GLTF_CORE_ONLY
+    // The core material has no view-dependent terms to prepare, and no albedo table
+    const float3 coreV = -ray.Direction;
+#else
+    const bsdf::View bsdfView =
+        bsdf::makeView(mat, -ray.Direction,
+                       bsdf::lookupAlbedos(mat, -ray.Direction, texturesHdr[HDR_LUT_INDEX], texturesHdr[HDR_SHEEN_INDEX]));
+    const bsdf::LutAlbedoTable albedoTable = {texturesHdr[HDR_LUT_INDEX]};  // the diffuse reads the GGX table at the light too
+#endif
+
+    // A surface that transmits light, diffusely or through the specular BTDF, is lit from both sides: the BSDF sample can reach
+    // the back hemisphere, and its MIS weight there assumes the light sample could too.
+    const bool transmissive = mat.diffuseTransmission > 0.0f || mat.transmission > 0.0f;
+
     DirectLight directLight;
-    sampleLights(hit.pos, pbrMat.N, ray.Direction, seed, directLight, /*isVolumeSample=*/false,
-                 /*lightsFromBothSides=*/pbrMat.diffuseTransmissionFactor > 0.0f);
+    sampleLights(hit.pos, mat.core.frame.N, ray.Direction, seed, directLight, /*isVolumeSample=*/false,
+                 /*lightsFromBothSides=*/transmissive);
 
     // This checks if the light could contribute, but doesn't send a next event estimation (NEE) shadow ray yet.
     // The actual test and contribution are delayed to minimize per-bounce state.
-    bounce.nextEventValid = (dot(directLight.direction, hit.nrm) > 0.0f || pbrMat.diffuseTransmissionFactor > 0.0f)
-                            && directLight.pdf != 0.0f;
+    // A material that is only mirrors (bsdf::isMirror) gets no next-event estimation for an area light or the environment: the BSDF
+    // sample finds them by itself and takes the whole weight (the density DIRAC below), which is exact. A point light has no area for
+    // a BSDF ray to hit, so its highlight keeps the light sample.
+#if GLTF_CORE_ONLY
+    const bool mirrorOnly = bsdf::isMirrorCore(mat.core);
+#else
+    const bool mirrorOnly = bsdf::isMirror(mat);
+#endif
+    bounce.nextEventValid = (dot(directLight.direction, hit.nrm) > 0.0f || transmissive) && directLight.pdf != 0.0f
+                            && (directLight.pdf == DIRAC || !mirrorOnly);
 #if USE_CAUSTICS
     // A caster that extends a chain from the primary receiver: its light is the photons' (a receiver
     // after the chain resets it, and samples light as usual)
@@ -519,34 +613,25 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
       bounce.nextEventValid = false;
 #endif
 
-#if GLTF_USE_DISPERSION
-    // Dispersion: the wavelength the path already carries (0 if none yet, see the BSDF sample below)
-    pbrMat.wavelength = pt.wavelength;
-#endif
-
     //-----------------------------------------------------------------------
     // Evaluating the BSDF for the light
     //-----------------------------------------------------------------------
     if(bounce.nextEventValid)
     {
-      // Evaluating the BSDF at the hit point for the light
-      BsdfEvaluateData evalData;
-      evalData.k1 = -ray.Direction;
-      evalData.k2 = directLight.direction;
-      evalData.xi = float3(rand(seed), rand(seed), rand(seed));
-      bsdfEvaluate(evalData, pbrMat);
-      // bsdfEvaluateSimple(evalData, pbrMat);
+      // Evaluating the BSDF at the hit point for the light: each of the six lobes is evaluated and weighted for MIS
+      // against the light sample (bsdf::evaluateMis)
+#if GLTF_CORE_ONLY
+      const bsdf::MisResult evalData = bsdf::evaluateMisCore(mat.core, coreV, directLight.direction, directLight.pdf);
+#else
+      const bsdf::MisResult evalData = bsdf::evaluateMis(mat, bsdfView, directLight.direction, directLight.pdf, albedoTable);
+#endif
 
       // If the PDF is greater than 0, then we can sample the BSDF
       if(evalData.pdf > 0.0)
       {
-        // Weight for combining light and BSDF sampling strategies (Multiple Importance Sampling)
-        const float mis_weight = (directLight.pdf == DIRAC) ? 1.0F : directLight.pdf / (directLight.pdf + evalData.pdf);
-
-        // sample weight
-        const float3 w = pt.throughput * directLight.radianceOverPdf * mis_weight;
-        bounce.contribution += w * evalData.bsdf_diffuse;
-        bounce.contribution += w * evalData.bsdf_glossy;
+        // sample weight (MIS is already in the evaluation)
+        const float3 w = pt.throughput * directLight.radianceOverPdf;
+        bounce.contribution += w * evalData.value;
       }
       else
       {
@@ -560,10 +645,10 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
       // bounds a volume (diffuse transmission), which the shadow ray then starts on the far side of.
       bounce.shadowRayInside     = pt.isInside;
       bounce.shadowRayExtinction = volumeExtinction(pt.volumeMedium);
-      if(dot(directLight.direction, hit.nrm) <= 0.0F && pbrMat.thickness > 0.0F)
+      if(dot(directLight.direction, hit.nrm) <= 0.0F && mat.thickness > 0.0F)
       {
         bounce.shadowRayInside     = !pt.isInside;
-        bounce.shadowRayExtinction = volumeExtinction(makeVolumeMedium(pbrMat));
+        bounce.shadowRayExtinction = volumeExtinction(makeVolumeMedium(mat));
       }
 #endif
     }
@@ -574,51 +659,38 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     //-----------------------------------------------------------------------
     {
       // Sampling the BSDF at the hit point
-      BsdfSampleData sampleData;
-      sampleData.k1 = -ray.Direction;                              // outgoing direction
-      sampleData.xi = float3(rand(seed), rand(seed), rand(seed));  // random number
-#if GLTF_USE_DISPERSION
-      // A path that reaches dispersive glass without a wavelength proposes one for this sample. It keeps it
-      // only if the sample refracts (below): a reflection off the surface stays white.
-      const bool proposeWavelength = (pbrMat.dispersion > 0.0F && pt.wavelength <= 0.0F);
-      if(proposeWavelength)
-        pbrMat.wavelength = sampleWavelength(rand(seed));
+#if GLTF_CORE_ONLY
+      const bsdf::SampleResult sampleData = bsdf::sampleCore(mat.core, coreV, float3(rand(seed), rand(seed), rand(seed)));
+#else
+      const bsdf::SampleResult sampleData = bsdf::sample(mat, bsdfView, float3(rand(seed), rand(seed), rand(seed)), albedoTable);
 #endif
-      bsdfSample(sampleData, pbrMat);
-      // bsdfSampleSimple(sampleData, pbrMat);
 
       // Update the pt.throughput
-      pt.throughput *= sampleData.bsdf_over_pdf;
+      pt.throughput *= sampleData.weight;
 
 #if GLTF_USE_DISPERSION
-      // The path refracted into dispersive glass: from now on it carries this wavelength, and its throughput
-      // gets the wavelength's RGB weight once (the BSDF does not apply it for a path that carries one).
-      // Thin-walled transmission does not bend the ray, so the wavelength means nothing there.
-      if(proposeWavelength && sampleData.event_type == BSDF_EVENT_GLOSSY_TRANSMISSION && pbrMat.thickness > 0.0F)
-      {
-        pt.wavelength = pbrMat.wavelength;
-        pt.throughput *= wavelengthWeight(pt.wavelength);
-      }
+      // The path refracted into dispersive glass: from now on it carries this wavelength (its weight is already in the lobe
+      // that was sampled)
+      if(proposeWavelength && sampleData.event == bsdf::kEventGlossyTransmission)
+        pt.wavelength = mat.wavelength;
 #endif
-      ray.Direction    = sampleData.k2;  // new direction
-      pt.lastSamplePdf = sampleData.pdf;
+      ray.Direction    = sampleData.L;                         // new direction
+      pt.lastSamplePdf = mirrorOnly ? DIRAC : sampleData.pdf;  // no light sample shares the weight of a mirror's
 
 #if USE_DLSS_SHADER
       // #DLSS - Enable specular hit distance capture on first bounce if this is a glossy reflection
-      // Matches reference implementation: only capture for BSDF_EVENT_GLOSSY_REFLECTION
-      if(firstRay && ptDlssActive()
-         && (sampleData.event_type == BSDF_EVENT_GLOSSY_REFLECTION || sampleData.event_type == BSDF_EVENT_IMPULSE_REFLECTION))
+      // Matches reference implementation: only capture for a glossy reflection
+      if(firstRay && ptDlssActive() && sampleData.event == bsdf::kEventGlossyReflection)
       {
         pt.guide.captureSpecularHit = true;
       }
 #endif  // USE_DLSS_SHADER
 
       // The ray wasn't absorbed, so we can continue the path
-      if(sampleData.event_type != BSDF_EVENT_ABSORB)
+      if(sampleData.event != bsdf::kEventNone)
       {
         // Continue path (bounce)
-        bool isSpecular     = (sampleData.event_type & BSDF_EVENT_IMPULSE) != 0;
-        bool isTransmission = (sampleData.event_type & BSDF_EVENT_TRANSMISSION) != 0;
+        bool isTransmission = (sampleData.event & bsdf::kEventTransmission) != 0;
 
         // Compute the offset position for the next bounce
         float3 offsetDir = dot(ray.Direction, hit.geonrm) > 0 ? hit.geonrm : -hit.geonrm;
@@ -631,20 +703,20 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
         // rays use to count boundaries.
         //
         // Gated on GLTF_USE_TRANSMISSION: scenes without transmission never produce
-        // BSDF_EVENT_TRANSMISSION, so this branch is dead. makeVolumeMedium only when
+        // a transmission event, so this branch is dead. makeVolumeMedium only when
         // GLTF_USE_VOLUME is on (medium has nowhere to live otherwise).
 #if GLTF_USE_TRANSMISSION
-        if(isTransmission && pbrMat.thickness > 0.0F)
+        if(isTransmission && mat.thickness > 0.0F)
         {
           pt.isInside = !pt.isInside;
 #if GLTF_USE_VOLUME
           if(pt.isInside)
-            pt.volumeMedium = makeVolumeMedium(pbrMat);  // Entering volume: capture the medium for scatter/absorption
+            pt.volumeMedium = makeVolumeMedium(mat);  // Entering volume: capture the medium for scatter/absorption
 #endif
         }
 #endif
       }
-      else if(sampleData.event_type == BSDF_EVENT_ABSORB)  // If the ray is absorbed , then break
+      else  // If the ray is absorbed , then break
       {
         // Exit tracing rays, but still finish this iteration; in particular the visibility test
         // for the light that we may have hit.
@@ -678,7 +750,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     }
   }
 
-  return PathStepResult.eOutOfVolume;
+  return PathStepResult.eSurfaceHit;
 }
 
 //-----------------------------------------------------------------------
@@ -1084,7 +1156,7 @@ void probeCameraMedium(IRaytracer raytracer)
   {
     const float2 uv[2] = { float2(0), float2(0) };
     MeshState    mesh  = MeshState(float3(0, 0, 1), float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1), uv, true, 0.0F);
-    PbrMaterial mat = evaluateMaterial(pushConst.cameraMediumMaterial, mesh, allImages, allSamplers, texInfos, materials);
+    bsdf::Material mat = evaluateMaterial(pushConst.cameraMediumMaterial, mesh, allImages, allSamplers, texInfos, materials);
     const VolumeMedium medium = makeVolumeMedium(mat);
     result.inside             = 1;
     result.absorption         = float3(medium.absorption);
@@ -1135,7 +1207,7 @@ void probeCameraMedium(IRaytracer raytracer)
       {
         MeshState mesh = MeshState(hit.nrm, hit.tangent, hit.bitangent, hit.geonrm, hit.uv, !hit.frontFace, 0.0F);
         mesh.baseColorVertexMul = hit.color;
-        PbrMaterial mat = evaluateMaterial(max(0, node.materialID), mesh, allImages, allSamplers, texInfos, materials);
+        bsdf::Material mat = evaluateMaterial(max(0, node.materialID), mesh, allImages, allSamplers, texInfos, materials);
 
         const VolumeMedium medium = makeVolumeMedium(mat);
         result.inside             = 1;
@@ -1299,14 +1371,18 @@ void rahitShadow(inout ShadowPayload payload, in BuiltInTriangleIntersectionAttr
 
     bool   isInside   = payload.isInside;
     float3 extinction = payload.extinction;
-    payload.totalTransmission *= shadowMediumTransmittance(isInside, extinction, segmentLength);
 #if USE_CAUSTICS
     const bool blockCasters = payload.blockCasters;
 #else
     const bool blockCasters = false;
 #endif
-    payload.totalTransmission *= getShadowTransmission(renderNode, renderPrim, primitiveID, barycentrics, worldToObject,
-                                                       worldRayDir, isInside, extinction, blockCasters);
+    // The segment is travelled in the medium the ray was in before this crossing
+    const bool   wasInside     = isInside;
+    const float3 wasExtinction = extinction;
+    float        lengthScale   = 1.0F;
+    const float3 crossing = getShadowTransmission(renderNode, renderPrim, primitiveID, barycentrics, worldToObject,
+                                                  worldRayDir, isInside, extinction, lengthScale, blockCasters);
+    payload.totalTransmission *= shadowMediumTransmittance(wasInside, wasExtinction, segmentLength * lengthScale) * crossing;
     payload.isInside   = isInside;
     payload.extinction = extinction;
 

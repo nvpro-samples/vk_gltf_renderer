@@ -145,7 +145,7 @@ enum Visualization
   eTriangleID,
   eFaceOrientation,
   // Khronos glTF-Sample-Renderer DEBUG_* parity (subset — only the modes that map to fields
-  // already populated in PbrMaterial; otherwise we render the base color as a fallback).
+  // already populated in bsdf::Material; otherwise we render the base color as a fallback).
   eOcclusion,
   eClearcoatFactor,
   eClearcoatRoughness,
@@ -353,12 +353,12 @@ struct CausticParams
   CausticPhoton* sorted     = nullptr;  // The ones that landed, by hash cell
   uint*          cellStarts = nullptr;  // Hash cells + 1 entries: where each cell's photons start in `sorted`, the
                                         // last the count; after them, one running total per block of 256 cells
-  uint           mapSlots   = 0;        // Slots of `photons`: the photons of the frame beyond them are not kept
-  uint           cellMask   = 0;        // Hash cells - 1 (a power of two minus one)
-  float          cellSize   = 1.0F;     // Of the grid, in world units
-  float gatherPixels = 0.0F;  // Radius of a gather in pixels of the camera at the receiver, this frame
-  float gatherWorld  = 0.0F;  // ...and at most this, in world units: both shrink as the accumulation grows
-  uint  gatherMax    = 0;     // Where more photons are in the disk, the disk shrinks to hold this many
+  uint  mapSlots     = 0;               // Slots of `photons`: the photons of the frame beyond them are not kept
+  uint  cellMask     = 0;               // Hash cells - 1 (a power of two minus one)
+  float cellSize     = 1.0F;            // Of the grid, in world units
+  float gatherPixels = 0.0F;            // Radius of a gather in pixels of the camera at the receiver, this frame
+  float gatherWorld  = 0.0F;            // ...and at most this, in world units: both shrink as the accumulation grows
+  uint  gatherMax    = 0;               // Where more photons are in the disk, the disk shrinks to hold this many
 };
 
 // Push constant
@@ -366,7 +366,7 @@ struct PathtracePushConstant
 {
   int             maxDepth              = 5;     // Maximum depth of the ray
   int             frameCount            = 0;     // Frame number
-  float           fireflyClampThreshold = 10.f;  // Firefly clamp threshold
+  float           fireflyClampThreshold = 0.f;   // Firefly clamp threshold, 0 = off
   float           texGradScale          = 0.f;   // Ray-footprint gradient scale
   int             numSamples            = 1;     // Number of samples per pixel per frame
   int             totalSamples          = 0;     // Total samples accumulated so far

@@ -22,6 +22,7 @@
 #include <optional>
 
 #include "renderer_pathtracer.hpp"
+#include "renderer_rasterizer.hpp"
 
 //--------------------------------------------------------------------------------------------------
 // Status bar along the bottom of the window: what the renderer is doing, for a developer to read at a
@@ -33,8 +34,10 @@ namespace ui::statusbar {
 struct Content
 {
   // The path trace: how far the image is, what a frame costs, what renders it and which shader (see
-  // PathTracer::getStatus()). Empty with the rasterizer, which has nothing to report.
+  // PathTracer::getStatus()).
   std::optional<PathTracer::Status> pathTracer;
+  // The raster frame: what it costs, what it draws, DLSS-SR and the sizes (see Rasterizer::getStatus()).
+  std::optional<Rasterizer::Status> rasterizer;
 };
 
 // Draw the bar. Call it every frame the bar is shown: ImGui carries the room it takes to the next

@@ -395,7 +395,11 @@ void nvvkgltf::SceneVk::create(VkCommandBuffer cmd,
   // Build opacity micromaps last: this flushes pending uploads and records the micromap builds so
   // they complete before the BLAS build reads them (no-op when disabled or unused by the scene).
   if(m_rayTracingEnabled)
+  {
     m_sceneOmm.create(cmd, staging, scn);
+    m_sceneDescDirty = true;  // the micromap debug-view pointer is only known now; the caller uploads it
+    (void)flushSceneDescIfDirty(staging, scn);
+  }
 }
 
 //========== Sync / Upload ==========
@@ -514,6 +518,7 @@ void nvvkgltf::SceneVk::updateSceneDescBuffer(nvvk::CmdUploaderInterface& stagin
   scene_desc.renderPrimitives      = (shaderio::GltfRenderPrimitive*)m_bRenderPrim.address;
   scene_desc.renderNodes           = (shaderio::GltfRenderNode*)m_bRenderNode.address;
   scene_desc.lights                = (shaderio::GltfLight*)m_bLights.address;
+  scene_desc.ommPrimitives         = (shaderio::OmmPrimitive*)m_sceneOmm.primitiveInfoAddress();
   scene_desc.numLights             = static_cast<int>(scn.getRenderLights().size());
   scene_desc.iesProfiles           = (float*)m_bIesProfiles.address;
   scene_desc.iesProfileSampleCount = nvvkgltf::kIesProfileSampleCount;
@@ -1832,7 +1837,11 @@ void nvvkgltf::SceneVk::recreatePreservingTextures(VkCommandBuffer cmd, nvvk::Cm
   (void)flushSceneDescIfDirty(staging, scn);
 
   if(m_rayTracingEnabled)
+  {
     m_sceneOmm.create(cmd, staging, scn);
+    m_sceneDescDirty = true;  // see SceneVk::create
+    (void)flushSceneDescIfDirty(staging, scn);
+  }
 }
 
 void nvvkgltf::SceneVk::buildTextureSamplerSlots(const tinygltf::Model& model)

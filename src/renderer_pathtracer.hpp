@@ -75,9 +75,9 @@ public:
   };
 
   void onAttach(Resources& resources, nvvk::ProfilerGpuTimer* profiler) override;
-  void setProfilerTimeline(nvutils::ProfilerTimeline* timeline)
+  void setProfilerTimeline(nvutils::ProfilerTimeline* timeline) override
   {
-    m_profilerTimeline = timeline;
+    BaseRenderer::setProfilerTimeline(timeline);
 #if defined(USE_OIDN_DENOISER)
     m_oidn->setProfilerTimeline(timeline);
 #endif
@@ -117,7 +117,11 @@ public:
   VkPipeline                      m_rqPipeline{};     // Ray tracing pipeline
   shaderio::PathtracePushConstant m_pushConst{};      // Information sent to the shader
   bool                            m_autoFocus{true};  // Enable auto-focus
-  VkShaderModule                  m_shaderModule{};   // Shader module for RTX
+  // The value the firefly clamp's Auto uses. GltfRenderer keeps it current (it needs the environment and the lights):
+  // when the environment, the scene, the lights or the HDR intensity change, not on every frame or sky bake.
+  float              autoFireflyClamp{0.0F};
+  [[nodiscard]] bool fireflyClampIsAuto() const { return m_fireflyClamp < 0.0F; }
+  VkShaderModule     m_shaderModule{};  // Shader module for RTX
 
   nvvk::PipelineCacheManager m_pipelineCache{};  // Pipeline cache for faster creation
 
@@ -142,6 +146,10 @@ public:
   std::vector<int>   m_volumeMaterialList;   // Camera Medium picker: the volume materials, listed while it is open
   nvvk::Buffer       m_cameraMediumBuffer;   // shaderio::CameraMedium: the medium camera paths start in
   bool               m_useSER{true};         // Requested SER state; clamped to m_supportSER each frame.
+  // The firefly clamp as chosen (ptFireflyClamp): 0 is Off, above 0 the user's value, below 0 Auto. The threshold the
+  // shader gets (m_pushConst.fireflyClampThreshold) is made from it every frame: in Auto, from autoFireflyClamp.
+  float                  m_fireflyClamp{-1.0F};
+  static constexpr float FIREFLY_CLAMP_AUTO = -1.0F;  // The value of m_fireflyClamp that means Auto
   bool m_shadowTransmission{true};  // Shadow rays pass through transmissive surfaces (biased; see ePtShadowTransmission).
   bool m_pipelineUseSER{false};     // SER value the currently-live pipelines were built with.
 
@@ -315,14 +323,16 @@ public:
   void                                  restartAdaptiveSampling();
   sample_schedule::ThroughputSearch     m_throughputSearch;       // Auto SPP's Throughput target
   sample_schedule::FrameRateControl     m_frameRateControl;       // Auto SPP's frame-rate targets
+  double                                m_prevAdaptiveWallMs{0.0};  // Wall time of the frame before
   std::chrono::steady_clock::time_point m_lastAdaptiveFrameTime;  // When the previous frame was rendered
 #if defined(USE_OPTIX_DENOISER)
   // The "Optix denoiser" profiler section's GPU time: the CUDA-measured invoke, per in-flight frame slot
   std::array<double, nvutils::ProfilerTimeline::MAX_FRAME_DELAY> m_optixGpuUs{};
   nvutils::ProfilerTimeline::GpuTimeProvider                     m_optixTimeProvider{
-                          .apiName       = "CUDA",
-                          .frameFunction = [this](nvutils::ProfilerTimeline::FrameSectionID sec, double& gpuTime) {
-        gpuTime = m_optixGpuUs[sec.subFrame];
+                          .apiName = "CUDA",
+                          .frameFunction = [this](nvutils::ProfilerTimeline::FrameSectionID sec, nvutils::ProfilerTimeline::GpuTimeRange& gpuRange) {
+        // CUDA's clock, only the duration is meaningful (clockDomain 0)
+        gpuRange = {0.0, m_optixGpuUs[sec.subFrame]};
         return true;
       }};
 #endif
@@ -342,7 +352,6 @@ public:
   DenoiserHandoff                            m_handoff;
   std::atomic<uint32_t>      m_pipelineGeneration{0};   // Bumped whenever a new or swapped pipeline is installed
   uint64_t                   m_adaptivePipelineKey{0};  // Pipeline (generation, technique) Auto SPP was found with
-  nvutils::ProfilerTimeline* m_profilerTimeline{nullptr};
   bool                       m_adaptiveSampling{true};
   int m_adaptiveSamples{MIN_SAMPLES_PER_PIXEL};  // Auto SPP's samples per frame; ptSamples keeps the user's value
   int m_totalSamplesAccumulated{0};              // Track total samples separately
@@ -408,22 +417,28 @@ public:
   // What the status bar reports about the path trace (see ui_status_bar.hpp).
   struct Denoiser
   {
-    const char* name;
-    bool        active;  // Its image is the one on screen (the others are on, but not showing now)
+    const char* name   = nullptr;
+    bool        active = false;  // Its image is the one on screen (the others are on, but not showing now)
   };
   struct Status
   {
-    ShaderStatus          shader;
-    int                   samples;          // Samples per pixel in the image
-    int                   maxSamples;       // The count the accumulation stops at
-    int                   samplesPerFrame;  // Traced by the last frame
-    float                 msppPerSecond;    // Mega-sample-pixels per second of wall time, rolling average
-    float                 pathTraceMs;      // GPU time of the path-trace dispatch; 0 while the profiler has none
-    std::vector<Denoiser> denoisers;        // Every denoiser that is on; empty for none
-    VkExtent2D            renderSize;       // What the path tracer traces (below the output size when DLSS upscales)
-    VkExtent2D            outputSize;       // The viewport image
+    ShaderStatus          shader          = ShaderStatus::eAllFeatures;
+    int                   samples         = 0;     // Samples per pixel in the image
+    int                   maxSamples      = 1;     // The count the accumulation stops at
+    int                   samplesPerFrame = 0;     // Traced by the last frame
+    float                 msppPerSecond   = 0.0F;  // Mega-sample-pixels per second of wall time, rolling average
+    float                 pathTraceMs     = 0.0F;  // GPU time of the path-trace dispatch; 0 while the profiler has none
+    std::vector<Denoiser> denoisers;               // Every denoiser that is on; empty for none
+    VkExtent2D renderSize = {};  // What the path tracer traces (below the output size when DLSS or OptiX upscales)
+    VkExtent2D outputSize = {};  // The viewport image
   };
   Status getStatus(const Resources& resources);
+
+  // The profiler section the path trace dispatch records under, one per technique
+  const char* pathTraceTimerName() const
+  {
+    return m_renderTechnique == RenderTechnique::RayQuery ? "Path Trace (RQ)" : "Path Trace (RTX)";
+  }
 
   // Samples per frame the next frame traces before it ends on a stop: Auto SPP's count, the
   // setting (ptSamples), or 1 when DLSS renders every frame

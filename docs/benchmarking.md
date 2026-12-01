@@ -94,11 +94,18 @@ for a timing comparison pin the count instead (`--ptSamples N`).
 
 The frame-rate targets (Interactive to Max Quality, the interactive default) do not search
 (`sample_schedule::FrameRateControl`): after each reset the count climbs by one per frame until the
-path-trace GPU time reaches the target, then holds while the view is still. Comparing the cost per
+path-trace GPU time reaches the target, then holds while the view is still. The time between frames also lowers
+the count in proportion when it is over the target: the profiler's time can stay stale for several
+frames after the view gets costlier (a close-up after a far view), and the count would climb on it. Comparing the cost per
 sample across counts, as the throughput search does, proved unreliable on a live GPU (clock changes,
 thermal throttling, sub-millisecond frames).
 
 ### Convergence series in one run (`--outputSamples`)
+
+For a comparison of two executables against their own independently seeded references,
+including OIDN and an HTML report of error versus sample count and render-loop time,
+use `utils/benchmark/convergence.py`. Its [methodology and usage](../utils/benchmark/README.md#convergence-and-oidn-comparison)
+explain the scene selection, reference noise diagnostic and display-space metrics.
 
 To study convergence (for example a denoiser against a converged reference), save the image at
 several sample counts from a single accumulation instead of one run per count:

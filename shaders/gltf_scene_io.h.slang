@@ -72,6 +72,19 @@ struct GltfRenderPrimitive
   VertexBuffers vertexBuffer;
 };
 
+// Per-render-primitive opacity micromap data, read only by the Opacity Micromap debug view
+// (Visualization::eOpacityMicromap) to find the subdivision level of the micromap triangle that was hit.
+// Indexed by renderPrimID; all-zero when the primitive has no micromap.
+struct OmmPrimitive
+{
+  uint* triangles = nullptr;  // VkMicromapTriangleKHR records: {uint32 dataOffset, uint16 level, uint16 format}
+  uint* indices = nullptr;   // per-triangle micromap index buffer (tightly packed); null = identity (index == triangle)
+  uint  triangleStride = 0;  // byte stride of the records in `triangles`
+  uint  indexStride    = 0;  // byte size of one entry of `indices` (1, 2 or 4)
+  uint baseTriangle = 0;  // added to the looked-up index (VkAccelerationStructureTrianglesOpacityMicromapKHR::baseTriangle)
+  uint pad = 0;
+};
+
 // EmissiveTriangle::flags
 enum EmissiveTriangleFlags
 {
@@ -191,7 +204,9 @@ struct GltfShadeMaterial
 {
   float4 pbrBaseColorFactor = float4(1);
   float3 emissiveFactor     = float3(0);
-  float  normalTextureScale = 1;
+  // The scales of the two normal maps share one word, as halves: normalTexture in the low 16 bits,
+  // KHR_materials_clearcoat's clearcoatNormalTexture in the high 16 bits (1.0 is 0x3C00). Read with unpackNormalScale().
+  uint normalScales = 0x3C003C00u;
 
   float pbrRoughnessFactor = 1;
   float pbrMetallicFactor  = 1;
@@ -371,11 +386,12 @@ struct GltfScene
   GltfRenderNode*      renderNodes;
   GltfRenderPrimitive* renderPrimitives;
   GltfLight*           lights;
-  int                  numLights;  // number of punctual lights
+  OmmPrimitive*        ommPrimitives;  // per renderPrimID, null when the scene has no micromap (debug view only)
+  int                  numLights;      // number of punctual lights
   EmissiveTriangle*    emissiveTriangles;
-  int                  numEmissiveTriangles;      // number of sampled emissive triangles (area lights)
-  float                emissiveTotalWeight;       // sum of per-triangle selection weights (area * defensive luminance)
-  float                emissiveMeanLum;           // area-weighted mean emitter luminance (for defensive sampling)
+  int                  numEmissiveTriangles;  // number of sampled emissive triangles (area lights)
+  float                emissiveTotalWeight;   // sum of per-triangle selection weights (area * defensive luminance)
+  float                emissiveMeanLum;       // area-weighted mean emitter luminance (for defensive sampling)
 
   // EXT_lights_ies: flattened [profile][sample] table, sample = normalized candela (peak = 1) at
   // vertical angle sample/(iesProfileSampleCount-1) * 180 degrees off the light's photometric axis,

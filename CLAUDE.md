@@ -30,11 +30,14 @@ C++20. Host and device share structs via `shaders/shaderio.h`.
 | KHR_interactivity behavior graphs: node execution, event wiring, coverage status | [docs/interactivity.md](docs/interactivity.md) |
 | Beta caustics, a guide for newcomers: why, how it works step by step (photons, splats, the photon map, the partition, the aim, the grid, the gather), settings, what was measured, ideas to improve it | [docs/caustics.md](docs/caustics.md) |
 | Sky models: physical atmosphere, gradient, units and calibration, the sun, glTF mapping | [docs/sky.md](docs/sky.md) |
+| The path tracer shader for newcomers, function by function (`processPixel` → `pathTrace` → `pathTraceOneBounce`): payload, hit state, environment MIS, light choice, lobes, evaluation vs sampling, the shadow ray, volumes | [docs/pathtracer_walkthrough.md](docs/pathtracer_walkthrough.md) |
+| The math of `bsdf::evaluateMis` and `bsdf::sample` (value, pdf, weight, L, event), field by field, with the core (Lambert + GGX + Fresnel), each `KHR_materials_*` extension as a change to a lobe, and what we add beyond the specification; math, source link and function for every formula | [docs/khronos_pbr_implementation.md](docs/khronos_pbr_implementation.md) |
+| Details behind that guide: mirror-only materials, volume transport and the path estimator, the thin-film model, the rasterizer, tests and known gaps, the reference algorithm | [docs/khronos_pbr_appendices.md](docs/khronos_pbr_appendices.md) |
 | Environment *pipeline*: the analytic bake, lighting vs background fields, preview/commit | [docs/developer.md](docs/developer.md) (§ Environment Lighting) |
 | MCP shader timing: enabling `--mcp`, the tool surface, measuring a change | [docs/mcp.md](docs/mcp.md) |
 | Runtime behavior, editor workflows, features | [docs/user-guide.md](docs/user-guide.md) |
 | DLSS / OptiX / OIDN denoising, motion vectors, jitter/reset (incl. why animated meshes ghost) | [docs/denoising.md](docs/denoising.md) |
-| Headless timing / scripted GPU benchmarks | [docs/benchmarking.md](docs/benchmarking.md) |
+| Headless timing / scripted GPU benchmarks / convergence against each build's own reference | [docs/benchmarking.md](docs/benchmarking.md), [utils/benchmark/README.md](utils/benchmark/README.md) |
 | Capture the UI (panels + viewport) or script-drive selection to review UI/UX | [docs/benchmarking.md](docs/benchmarking.md) (§ UI inspection) |
 | Test suite: running (CTest vs. direct), adding tests, benchmarks | [tests/README.md](tests/README.md) |
 | Where scene/model assets come from | [docs/external_assets.md](docs/external_assets.md), [docs/resources.md](docs/resources.md) |
@@ -195,6 +198,8 @@ you are expected to keep them that way:
 | A user-facing feature, menu, or shortcut | [docs/user-guide.md](docs/user-guide.md); a command or shortcut goes in `registerCommands()` (Help lists it from there) — see developer.md § Add a command |
 | DLSS/OptiX/OIDN, motion-vector / jitter / reset behavior | [docs/denoising.md](docs/denoising.md) |
 | A sky model, its units, the sun, or the `OMI_environment_sky` mapping | [docs/sky.md](docs/sky.md) |
+| The flow of `shaders/gltf_pathtrace.slang` (a step of the bounce, the loop, `PathStepResult`, `BounceScratch`, the payload) | [docs/pathtracer_walkthrough.md](docs/pathtracer_walkthrough.md); its figures are `docs/images/pathtracer/generate_figures.mjs` |
+| The BSDF (lobes, weights, sampling, MIS) or a material extension's evaluation | [docs/khronos_pbr_implementation.md](docs/khronos_pbr_implementation.md) (section 3 is the two calls; [the appendices](docs/khronos_pbr_appendices.md) hold the tests and the rest) |
 | Environment sources, the sky bake, or the lighting/background split | [docs/developer.md](docs/developer.md) + [docs/user-guide.md](docs/user-guide.md) |
 | glTF 2.1 external-asset load/save/edit behavior | [docs/external_assets.md](docs/external_assets.md) |
 | Other glTF 2.1 support, a draft-spec assumption, or the tinygltf fork | [docs/gltf_2_1.md](docs/gltf_2_1.md) (status, patch log); mark draft-spec choices `PROVISIONAL(...)` and add a fixture to `tests/gltf_2_1/generate_fixtures.py` |

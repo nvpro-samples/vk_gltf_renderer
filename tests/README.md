@@ -239,3 +239,7 @@ For continuous integration, add to your workflow:
 - name: Run tests
   run: ctest --test-dir build -C Release --output-on-failure
 ```
+
+## BSDF conformance tests
+
+`tests/bsdf` checks the BSDF of `shaders/bsdf` (and the GGX table of the sibling `nvpro_core2`) against the glTF 2.0 specification on the CPU, without a GPU or a build: `python tests/bsdf/run_tests.py`. See [tests/bsdf/README.md](bsdf/README.md).

@@ -344,6 +344,8 @@ GltfRenderer::GltfRenderer(nvutils::ParameterRegistry* paramReg, const nvutils::
                  Persist::eYes, -24.0F, 24.0F);
   m_settings.add({"tmEvMax", "Tonemapper: Auto-exposure maximum (EV100)"}, &m_resources.tonemapperData.evMaxValue,
                  Persist::eYes, -24.0F, 24.0F);
+  m_settings.add({"tmAverageMode", "Tonemapper: Average Mode [Mean:0, Median:1]"},
+                 &m_resources.tonemapperData.averageMode, Persist::eYes, 0, 1);
 
   // Panel visibility: persisted before, but not settable. Exposed now so a scripted capture can
   // hide the chrome (see docs/benchmarking.md).
@@ -903,6 +905,7 @@ void GltfRenderer::onAttach(nvapp::Application* app)
   m_pathTracer.setProfilerTimeline(m_profilerTimeline);
   m_pathTracer.setBusyWindow(&m_busy);  // Show BusyWindow during async shader/pipeline compiles
   m_rasterizer.onAttach(m_resources, &m_profilerGpuTimer);
+  m_rasterizer.setProfilerTimeline(m_profilerTimeline);
 
   m_pathTracer.createPipeline(m_resources);
   m_rasterizer.createPipeline(m_resources);
@@ -2934,15 +2937,16 @@ void GltfRenderer::refreshBakedEnvironment()
 }
 
 //--------------------------------------------------------------------------------------------------
-// Returns the scene-appropriate firefly clamp threshold:
+// Refreshes the value the Firefly Clamp's Auto uses (what Off and User ignore):
 //   - HDR or baked analytic environment → use its luminance integral (already calibrated to the
 //     environment's range; a baked sky populates the same integral through updateFromGpuImage)
 //   - Otherwise → a fixed baseline high enough to preserve legitimately bright highlights
 void GltfRenderer::calibrateFireflyClamp()
 {
-  m_fireflyClampCalibratedFor                    = int(m_resources.settings.envSystem);
-  m_fireflyClampScenePeak                        = sceneLightPeak();
-  m_pathTracer.m_pushConst.fireflyClampThreshold = defaultFireflyClamp();
+  m_fireflyClampCalibratedFor   = int(m_resources.settings.envSystem);
+  m_fireflyClampScenePeak       = sceneLightPeak();
+  m_fireflyClampEnvIntensity    = m_resources.settings.envIntensity();
+  m_pathTracer.autoFireflyClamp = defaultFireflyClamp();
 }
 
 float GltfRenderer::sceneLightPeak() const
@@ -2951,18 +2955,19 @@ float GltfRenderer::sceneLightPeak() const
 }
 
 // Adding a light, changing its type or intensity, or editing an emissive material changes the scene's light term
-// after the clamp was calibrated. The clamp is then reset to the default, even if the user had changed it: it is a
-// starting point, and a light edit is a new scene as far as it is concerned. A clamp of 0 is "disabled" and stays so.
+// after Auto was calibrated, and the HDR intensity changes what the samples carry. Auto is refreshed then; a user value
+// is never touched, and Off stays off. Only a clamp in Auto has anything to restart.
 void GltfRenderer::followSceneLightPeak()
 {
-  const float peak = sceneLightPeak();
-  if(peak == m_fireflyClampScenePeak)
+  const float peak      = sceneLightPeak();
+  const float intensity = m_resources.settings.envIntensity();
+  if(peak == m_fireflyClampScenePeak && intensity == m_fireflyClampEnvIntensity)
     return;
-  m_fireflyClampScenePeak = peak;
-  float& clamp            = m_pathTracer.m_pushConst.fireflyClampThreshold;
-  if(clamp > 0.0f)
-    clamp = defaultFireflyClamp();
-  resetFrame();
+  m_fireflyClampScenePeak       = peak;
+  m_fireflyClampEnvIntensity    = intensity;
+  m_pathTracer.autoFireflyClamp = defaultFireflyClamp();
+  if(m_pathTracer.fireflyClampIsAuto())
+    resetFrame();
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -3018,8 +3023,8 @@ float GltfRenderer::defaultFireflyClamp() const
   if(env != shaderio::EnvSystem::eHdr && !isBakedEnvironment(env))
     return 30.0f + emissivePeak;
 
-  // The environment's own integral: the sum of max(R,G,B) over solid angle.
-  float clamp = m_resources.hdrIbl.getIntegral();
+  // The environment's own integral: the sum of max(R,G,B) over solid angle. The samples carry the HDR intensity.
+  float clamp = m_resources.hdrIbl.getIntegral() * m_resources.settings.envIntensity();
 
   // The physical sky keeps its sun *out* of that image -- the sun is a directional light so that
   // its disk stays sharp and next-event estimation can sample it -- so the integral measures the
@@ -3481,8 +3486,8 @@ void GltfRenderer::finalizeSceneSetup(const std::filesystem::path& filename)
   // when optimalShader is off, the path tracer ignores currentFeatureSet.
   m_resources.recomputeSceneFeatures(dlssGuideRequired());
 
-  // Calibrate the firefly clamp to the scene: retroreflective materials can produce legitimately
-  // high peak radiance that the default clamp of 10 would clip, visibly suppressing the effect.
+  // Refresh what the firefly clamp's Auto uses for the scene: retroreflective materials can produce legitimately
+  // high peak radiance, and Auto is sized to the light the scene has.
   calibrateFireflyClamp();
 
   wireSceneToUi();  // Scene Browser + Inspector pointers, callbacks, bounds
@@ -4103,9 +4108,9 @@ void GltfRenderer::createDescriptorSets()
   // 2D IBL/transmission textures (see shaderio.h HDR_* indices):
   //   [0] HDR_IMAGE_INDEX   lat-long HDR environment image
   //   [1] HDR_LUT_INDEX     GGX split-sum BRDF LUT
-  //   [2] HDR_SHEEN_INDEX   Charlie sheen directional-albedo LUT (raster only)
+  //   [2] HDR_SHEEN_INDEX   Charlie sheen directional-albedo LUT (baked by the rasterizer, read by both paths)
   //   [3] HDR_OPAQUE_INDEX  opaque-pass color capture for screen-space transmission (raster only)
-  // PARTIALLY_BOUND lets the path tracer leave slots [2]/[3] unbound.
+  // PARTIALLY_BOUND lets a slot stay unbound until its owner writes it.
   m_resources.descriptorBinding[0].addBinding(shaderio::BindingPoints::eTexturesHdr, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                               HDR_TEXTURE_COUNT, VK_SHADER_STAGE_ALL, nullptr,
                                               VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT

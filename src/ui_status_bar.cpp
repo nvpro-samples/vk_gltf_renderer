@@ -188,13 +188,60 @@ Segment shaderSegment(PathTracer::ShaderStatus status)
   return {};
 }
 
+// A GPU time, "-- ms" while the profiler has none (nothing rendered lately), so the figure keeps its place.
+// Two decimals below a millisecond, where a raster frame often is.
+Segment gpuTimeSegment(float ms, const char* tooltip)
+{
+  if(ms <= 0.0F)
+    return {"-- ms", tooltip};
+  return {ms < 1.0F ? fmt::format("{:.2f} ms", ms) : fmt::format("{:.1f} ms", ms), tooltip};
+}
+
+// The renderer's resolution, then the output's when an upscaler (DLSS, OptiX Upscale 2X) sits between them
+Segment resolutionSegment(VkExtent2D renderSize, VkExtent2D outputSize, const char* renderer)
+{
+  if(renderSize.width != outputSize.width || renderSize.height != outputSize.height)
+    return {fmt::format("{} x {} -> {} x {}", renderSize.width, renderSize.height, outputSize.width, outputSize.height),
+            fmt::format("The {}'s resolution, then the output's: the image is upscaled between them", renderer)};
+  return {fmt::format("{} x {}", outputSize.width, outputSize.height), "Resolution of the image"};
+}
+
+// A count in a few digits: 950, 12.3 K, 4.56 M
+std::string compactCount(uint64_t count)
+{
+  if(count < 1000)
+    return fmt::format("{}", count);
+  if(count < 1000000)
+    return fmt::format("{:.1f} K", static_cast<double>(count) / 1e3);
+  return fmt::format("{:.2f} M", static_cast<double>(count) / 1e6);
+}
+
+// The left group gives way when the window is too narrow for both: true when it fits beside the right one
+bool leftFits(float leftWidth, const std::vector<Segment>& right)
+{
+  const float room = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x * 2.0F;
+  return leftWidth + groupWidth(right) + ImGui::GetFontSize() * 2.0F <= room;
+}
+
+// The right group, flush with the right edge of the bar; `afterSomething` when the line already holds an item.
+// A window narrower than the group clips its right end, so the first segments stay readable.
+void drawRightGroup(const std::vector<Segment>& group, bool afterSomething)
+{
+  const float padding = ImGui::GetStyle().WindowPadding.x;
+  const float room    = ImGui::GetWindowWidth() - padding * 2.0F;
+  const float x       = std::max(padding + room - groupWidth(group) - ImGui::GetFontSize() * 0.5F, padding);
+  if(afterSomething)
+    ImGui::SameLine(x);
+  else
+    ImGui::SetCursorPosX(x);
+  drawGroup(group, false);
+}
+
 // Left: how far the image is and what a frame costs. Right: what renders it.
 void drawPathTracerStatus(const PathTracer::Status& pt)
 {
   std::vector<Segment> speed;
-  // "-- ms" while the profiler has no time (nothing was traced lately), so the figure keeps its place
-  speed.push_back({pt.pathTraceMs > 0.0F ? fmt::format("{:.1f} ms", pt.pathTraceMs) : std::string("-- ms"),
-                   "GPU time of the path trace (average)"});
+  speed.push_back(gpuTimeSegment(pt.pathTraceMs, "GPU time of the path trace (average)"));
   speed.push_back({fmt::format("{} spp/frame", pt.samplesPerFrame), "Samples per pixel the last frame traced"});
   speed.push_back({fmt::format("{:.0f} MSPP/s", pt.msppPerSecond), "Mega-sample-pixels per second of wall time (rolling average)"});
 
@@ -209,26 +256,60 @@ void drawPathTracerStatus(const PathTracer::Status& pt)
                                            "denoises the first frame after a change and the other the accumulation after it.",
                          0, false, !denoiser.active, i > 0});
   }
-  if(pt.renderSize.width != pt.outputSize.width || pt.renderSize.height != pt.outputSize.height)
-    rendering.push_back({fmt::format("{} x {} -> {} x {}", pt.renderSize.width, pt.renderSize.height,
-                                     pt.outputSize.width, pt.outputSize.height),
-                         "The path tracer's resolution, then the output's: DLSS upscales between them"});
-  else
-    rendering.push_back({fmt::format("{} x {}", pt.outputSize.width, pt.outputSize.height), "Resolution of the image"});
+  rendering.push_back(resolutionSegment(pt.renderSize, pt.outputSize, "path tracer"));
   rendering.push_back(shaderSegment(pt.shader));
 
   // The speed figures give way when the window is too narrow for both groups
-  const float padding   = ImGui::GetStyle().WindowPadding.x;
-  const float room      = ImGui::GetWindowWidth() - padding * 2.0F;
-  const float leftWidth = progressWidth() + separatorWidth() + groupWidth(speed);
-  const bool  showSpeed = leftWidth + groupWidth(rendering) + ImGui::GetFontSize() * 2.0F <= room;
+  const bool showSpeed = leftFits(progressWidth() + separatorWidth() + groupWidth(speed), rendering);
 
   drawProgress(pt.samples, pt.maxSamples);
   if(showSpeed)
     drawGroup(speed, true);
 
-  ImGui::SameLine(padding + room - groupWidth(rendering) - ImGui::GetFontSize() * 0.5F);
-  drawGroup(rendering, false);
+  drawRightGroup(rendering, true);
+}
+
+// Left: what a frame costs and what it draws. Right: how it is drawn.
+void drawRasterizerStatus(const Rasterizer::Status& raster)
+{
+  std::vector<Segment> cost;
+  cost.push_back(gpuTimeSegment(raster.rasterMs, "GPU time of the raster frame (average): background, scene, DLSS-SR"));
+  cost.push_back({fmt::format("{:.0f} fps", ImGui::GetIO().Framerate), "Frames per second of wall time (rolling average)"});
+  cost.push_back({fmt::format("{} draws", compactCount(raster.draws)),
+                  "Visible primitives, one draw call each (the wireframe overlay draws them again)"});
+  cost.push_back({fmt::format("{} tris", compactCount(raster.triangles)), "Triangles those draws submit"});
+
+  std::vector<Segment> rendering;
+  using DlssState = Rasterizer::DlssState;
+  switch(raster.dlss)
+  {
+    case DlssState::eOff:
+      break;
+    case DlssState::eRunning:
+      rendering.push_back({fmt::format("DLSS-SR {}", raster.dlssMode), "DLSS Super Resolution antialiases and upscales the image"});
+      break;
+    case DlssState::eStarting:
+      rendering.push_back({fmt::format("DLSS-SR {}", raster.dlssMode),
+                           "DLSS-SR is starting: the frames render without it until it is ready", 0, false, true});
+      break;
+    case DlssState::eUnsupported:
+      rendering.push_back({"DLSS-SR unsupported", "DLSS-SR is on, but this GPU or driver cannot run it: the frames render without it",
+                           IM_COL32(230, 80, 70, 255), false, true});
+      break;
+  }
+  if(raster.transmissionPass)
+    rendering.push_back({"Transmission pass",
+                         "The scene has KHR_materials_transmission: opaque surfaces render first and are captured, then the "
+                         "transmissive and blended ones refract that capture"});
+  if(raster.wireframe)
+    rendering.push_back({"Wireframe", "The wireframe overlay is drawn over the shaded scene"});
+  rendering.push_back(resolutionSegment(raster.renderSize, raster.outputSize, "rasterizer"));
+
+  const bool showCost = leftFits(groupWidth(cost), rendering);
+  if(showCost)
+    drawGroup(cost, false);
+
+  drawRightGroup(rendering, showCost);
 }
 
 }  // namespace
@@ -254,6 +335,8 @@ void render(const Content& content)
     {
       if(content.pathTracer)
         drawPathTracerStatus(*content.pathTracer);
+      else if(content.rasterizer)
+        drawRasterizerStatus(*content.rasterizer);
       ImGui::EndMenuBar();
     }
   }

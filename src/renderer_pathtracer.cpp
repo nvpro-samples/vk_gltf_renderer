@@ -70,8 +70,8 @@ PathTracer::PathTracer()
   // Default parameters for overall material
   m_pushConst.maxDepth              = 15;
   m_pushConst.frameCount            = 0;
-  m_pushConst.fireflyClampThreshold = 10.;
-  m_pushConst.numSamples            = 1;  // Number of samples per pixel
+  m_pushConst.fireflyClampThreshold = 0.;  // Made every frame from m_fireflyClamp (default Auto)
+  m_pushConst.numSamples            = 1;   // Number of samples per pixel
 
 #if defined(USE_DLSS)
   m_dlss = std::make_unique<Dlss>(Dlss::Kind::RR);
@@ -194,7 +194,8 @@ void PathTracer::registerParameters(SettingsRegistry* settings, std::function<vo
                  .help            = "PathTracer: Samples per pixel traced each frame (see ptMaxSamples for the total)",
                  .callbackSuccess = [this](const nvutils::ParameterBase* const) { m_adaptiveSampling = false; }},
                 &m_pushConst.numSamples, Persist::eYes, MIN_SAMPLES_PER_PIXEL, MAX_SAMPLES_PER_PIXEL);
-  settings->add({"ptFireflyClamp", "PathTracer: Firefly clamp threshold"}, &m_pushConst.fireflyClampThreshold, Persist::eYes);
+  settings->add({"ptFireflyClamp", "PathTracer: Firefly clamp: 0 = off, above 0 = threshold, -1 = Auto (sized to the environment and lights)"},
+                &m_fireflyClamp, Persist::eYes);
   // Not persisted: a different value only changes the noise pattern, which nobody wants carried into the next session.
   settings->add({"ptSeed",
                  "PathTracer: Random sequence (0 = default); another value gives statistically independent noise, "
@@ -351,8 +352,7 @@ PathTracer::TabSettings PathTracer::tabSettings(SettingsTab tab, const Resources
       break;
     case SettingsTab::eTransport:
       shown.add(&m_pushConst.maxDepth);
-      // Not the firefly clamp: GltfRenderer::calibrateFireflyClamp() sets it for each environment, so
-      // the declared default is not what it should return to
+      shown.add(&m_fireflyClamp);
       shown.add(&m_shadowTransmission);
       shown.add(&resources.settings.cameraMedium);
       if(resources.settings.cameraMedium == CameraMediumMode::eOn)
@@ -507,8 +507,63 @@ bool PathTracer::uiTransportTab(Resources& resources)
     return changed;
 
   changed |= PE::SliderInt("Max Depth", &m_pushConst.maxDepth, 0, 100, "%d", 0, "Maximum number of bounces");
-  changed |= PE::SliderFloat("FireFly Clamp", &m_pushConst.fireflyClampThreshold, 0.0f, 100.0f, "%.4g", 0,
-                             "Clamp threshold for fireflies. 0 = disabled.");
+  // Off, User or Auto: one setting. 0 is Off, above 0 the user's value (kept until the user edits it), below 0 Auto,
+  // the value sized to the scene. Switching to User from Off or Auto starts from the value Auto has now.
+  const float autoClamp = autoFireflyClamp;
+  const bool  isOff     = m_fireflyClamp == 0.0F;
+  const bool  isAuto    = m_fireflyClamp < 0.0F;
+  const bool  isUser    = m_fireflyClamp > 0.0F;
+  changed |= PE::entry(
+      "FireFly Clamp",
+      [this, autoClamp, isOff, isUser, isAuto] {
+        bool picked = false;
+        if(ImGui::RadioButton("Off", isOff) && !isOff)
+        {
+          m_fireflyClamp = 0.0F;
+          picked         = true;
+        }
+        ImGui::SameLine();
+        if(ImGui::RadioButton("User", isUser) && !isUser)
+        {
+          m_fireflyClamp = autoClamp > 0.0F ? autoClamp : 10.0F;
+          picked         = true;
+        }
+        ImGui::SameLine();
+        if(ImGui::RadioButton("Auto", isAuto) && !isAuto)
+        {
+          m_fireflyClamp = FIREFLY_CLAMP_AUTO;
+          picked         = true;
+        }
+        nvgui::tooltip(fmt::format("Auto, now {:.4g}: the environment's luminance integral times the HDR intensity, plus the\n"
+                                   "sun and the lights. Refreshed when the environment, the scene, the lights or the HDR\n"
+                                   "intensity change. Removes fireflies, at the cost of dimming bright highlights.",
+                                   autoClamp)
+                           .c_str());
+        return picked;
+      },
+      "Off: no clamp. User: the value below, kept as it is. Auto: a value sized to the light in the scene,\n"
+      "refreshed when the environment, the scene, the lights or the HDR intensity change.");
+  // Auto and Off only show their value: the slider edits the user's value
+  float shownClamp = isAuto ? autoClamp : std::max(m_fireflyClamp, 0.0F);
+  ImGui::BeginDisabled(!isUser);
+  if(PE::SliderFloat("Clamp Value", &shownClamp, 0.0F, 100.0F, "%.4g", 0,
+                     "Samples brighter than this are scaled down: removes fireflies, and dims the glossy\n"
+                     "highlights of lights brighter than it. Editable in User."))
+  {
+    m_fireflyClamp = std::max(shownClamp, 1e-3F);  // stays User: Off is the Off choice
+    changed        = true;
+  }
+  ImGui::EndDisabled();
+  if(isUser && m_fireflyClamp < autoClamp)
+  {
+    PE::entry("", [autoClamp] {
+      ImGui::TextColored(ImVec4(0.95F, 0.65F, 0.2F, 1.0F), "below Auto (%.4g)", autoClamp);
+      nvgui::tooltip(
+          "The clamp is below the light level of the scene: bright highlights are dimmed.\n"
+          "A new HDR, a brighter sun or a new light can leave a user value too low: Auto is refreshed for them.");
+      return false;
+    });
+  }
   changed |= PE::Checkbox("Shadow Transmission", &m_shadowTransmission,
                           "Let shadow rays pass straight through transmissive surfaces (KHR_materials_transmission).\n"
                           "Biased approximation: brightens what lies behind glass but ignores refraction,\n"
@@ -1112,8 +1167,7 @@ void PathTracer::onRender(VkCommandBuffer cmd, Resources& resources)
 
   // Tracing the rays: Ray Query or Ray Tracing
   {
-    auto timerSection =
-        m_profiler->cmdFrameSection(cmd, m_renderTechnique == RenderTechnique::RayQuery ? "Path Trace (RQ)" : "Path Trace (RTX)");
+    auto timerSection = m_profiler->cmdFrameSection(cmd, pathTraceTimerName());
     traceRays(cmd, renderingSize, resources);
   }
 
@@ -2459,20 +2513,13 @@ PathTracer::Status PathTracer::getStatus(const Resources& resources)
     denoisers.push_back({"OIDN", !dlssImage && view == DisplayBuffer::eOidnDenoised});
 #endif
 
-  float                                pathTraceMs = 0.0F;
-  nvutils::ProfilerTimeline::TimerInfo timerInfo;
-  std::string                          apiName;
-  const char* timerName = (m_renderTechnique == RenderTechnique::RayQuery) ? "Path Trace (RQ)" : "Path Trace (RTX)";
-  if(m_profilerTimeline && m_profilerTimeline->getFrameTimerInfo(timerName, timerInfo, apiName) && timerInfo.numAveraged > 0)
-    pathTraceMs = static_cast<float>(timerInfo.gpu.average / 1000.0);
-
   return Status{
       .shader          = getShaderStatus(resources),
       .samples         = m_totalSamplesAccumulated,
       .maxSamples      = std::max(resources.settings.maxSamples, 1),
       .samplesPerFrame = m_frameSamples,
       .msppPerSecond   = m_throughputRollingAvg.getAverage(),
-      .pathTraceMs     = pathTraceMs,
+      .pathTraceMs     = averageGpuMs(pathTraceTimerName()),
       .denoisers       = std::move(denoisers),
       .renderSize      = m_renderSize,
       .outputSize      = resources.gBuffers.getSize(),
@@ -2515,6 +2562,7 @@ void PathTracer::updateAdaptiveSampling(Resources& resources)
   const auto   now        = std::chrono::steady_clock::now();
   const double wallMs     = std::chrono::duration<double, std::milli>(now - m_lastAdaptiveFrameTime).count();
   m_lastAdaptiveFrameTime = now;
+  const double prevWallMs = std::exchange(m_prevAdaptiveWallMs, wallMs);
 
   // Reset samples when frame count resets to 0 (scene change, etc.), so the first frames after a change
   // stay responsive. The throughput search keeps what it found: it serves runs nobody interacts with.
@@ -2548,10 +2596,7 @@ void PathTracer::updateAdaptiveSampling(Resources& resources)
   nvutils::ProfilerTimeline::TimerInfo timerInfo;
   std::string                          apiName;
 
-  // Try both possible timer names based on rendering technique
-  const char* timerName = (m_renderTechnique == RenderTechnique::RayQuery) ? "Path Trace (RQ)" : "Path Trace (RTX)";
-
-  if(m_profilerTimeline->getFrameTimerInfo(timerName, timerInfo, apiName))
+  if(m_profilerTimeline->getFrameTimerInfo(pathTraceTimerName(), timerInfo, apiName))
   {
     // Convert from microseconds to milliseconds
     double currentFrameTimeMs = timerInfo.gpu.last / 1000.0;
@@ -2562,8 +2607,12 @@ void PathTracer::updateAdaptiveSampling(Resources& resources)
       m_adaptiveSamples =
           m_throughputSearch.update(m_adaptiveSamples, wallMs, getTargetFrameTimeMs(), MAX_ADAPTIVE_SAMPLES_PER_PIXEL);
     else
-      m_adaptiveSamples = m_frameRateControl.update(m_adaptiveSamples, currentFrameTimeMs, getTargetFrameTimeMs(),
+    {
+      // The frame before too: one hitch (a stall, a resize) is not a slow view
+      const double wallMin = std::min(wallMs, prevWallMs);
+      m_adaptiveSamples = m_frameRateControl.update(m_adaptiveSamples, currentFrameTimeMs, wallMin, getTargetFrameTimeMs(),
                                                     MIN_SAMPLES_PER_PIXEL, MAX_ADAPTIVE_SAMPLES_PER_PIXEL);
+    }
   }
 }
 
@@ -2789,6 +2838,9 @@ shaderio::PathtracePushConstant PathTracer::setupPushConstant(VkCommandBuffer cm
     m_pushConst.focalDistance =
         static_cast<float>(glm::length(resources.cameraManip->getEye() - resources.cameraManip->getCenter()));
   }
+
+  // The firefly clamp the shader gets: 0 (off), the user's value, or the value Auto was last given for the scene
+  m_pushConst.fireflyClampThreshold = m_fireflyClamp < 0.0F ? autoFireflyClamp : m_fireflyClamp;
 
   // Samples per frame: the setting (ptSamples), Auto SPP's count, or 1 with DLSS
   int samplesPerFrame = m_adaptiveSampling ? m_adaptiveSamples : m_pushConst.numSamples;

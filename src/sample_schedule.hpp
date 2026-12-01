@@ -61,10 +61,18 @@ public:
   void restart() { *this = {}; }
   bool held() const { return m_held; }
 
-  // The latest path-trace GPU time `gpuMs`, with `samples` the count returned last time. Returns the
-  // count to trace next.
-  int update(int samples, double gpuMs, double targetMs, int minSamples, int maxSamples)
+  // The latest path-trace GPU time `gpuMs`, the time between frames `wallMs`, and `samples`, the count
+  // returned last time. Returns the count to trace next.
+  int update(int samples, double gpuMs, double wallMs, double targetMs, int minSamples, int maxSamples)
   {
+    // The GPU time can stay stale for several frames after the view gets costlier (a close-up after a
+    // far view); the time between frames does not. A frame over the target by that clock lowers the
+    // count in proportion, whatever the GPU time says.
+    if(wallMs > targetMs * kHigh)
+    {
+      m_held = true;
+      return std::max(int(samples * targetMs / wallMs), minSamples);
+    }
     if(gpuMs <= 0.0)
       return samples;
     if(gpuMs > targetMs * kHigh)

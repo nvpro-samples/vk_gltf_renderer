@@ -9,7 +9,7 @@
 
 | Vulkan RTX Path Tracer & glTF Scene Editor |
 |---|
-| ![](docs/images/gltf_renderer.jpg) |
+| ![vk_gltf_renderer Screenshot](docs/images/vk_gltf_renderer.png) |
 
 A production-quality **Vulkan ray tracing** renderer and **glTF PBR material reference** for **glTF 2.0** scenes. Comes with a built-in **glTF scene editor** — edit scene hierarchies, author PBR materials, apply transforms with a gizmo, and save back to glTF — backed by a high-fidelity **RTX path tracer** with **DLSS Ray Reconstruction** and **OptiX AI Denoiser**. Built for graphics developers who want a reference they can study, profile, and extend.
 
@@ -80,6 +80,15 @@ cmake --build build
 | `BUILD_TESTING` | `OFF` | Build unit tests and benchmarks |
 | `SHADER_DEBUG_LEVEL` | `2` | Slang debug info in the embedded shaders. `2`+ enables Nsight source-level shader debugging but crashes AMD's Vulkan driver; release binaries are built with `0` |
 
+
+### Latest pre-built binaries
+
+| <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/windows8/windows8-original.svg" height="36"> | <img src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/linux/linux-original.svg" height="36"> |
+| :-: | :-: |
+| [![Download for Windows](https://img.shields.io/badge/Windows-Download-blue)](https://github.com/nvpro-samples/vk_gltf_renderer/releases/latest) | [![Download for Linux](https://img.shields.io/badge/Linux-Download-blue)](https://github.com/nvpro-samples/vk_gltf_renderer/releases/latest) |
+
+Pick your platform's file under **Assets** on the release page.
+
 ## Features
 
 - **Ray tracing**: High-quality path tracing reference for glTF PBR materials — Monte Carlo global illumination, next event estimation, multiple importance sampling, and adaptive sampling.
@@ -105,7 +114,7 @@ cmake --build build
 | Showcase | ![](docs/images/ABeautifulGame.jpg) ![](docs/images/ToyCar.jpg) ![](docs/images/DamagedHelmet.jpg) ![](docs/images/Sponza.jpg) |
 | Material features | ![](docs/images/SunglassesKhronos.jpg) ![](docs/images/SheenCloth.jpg) ![](docs/images/TransmissionTest.jpg) ![](docs/images/volume.png) ![](docs/images/volume_scatter.png) ![](docs/images/IridescenceAbalone.jpg) |
 | Lighting and camera | ![](docs/images/sky_1.jpg) ![](docs/images/hdr_1.jpg) ![](docs/images/dof_1.jpg) ![](docs/images/light.jpg) |
-| Caustics (beta), off then on | ![Cut-glass tumbler, caustics off](docs/images/caustics_tumbler_off.jpg) ![Cut-glass tumbler, caustics on](docs/images/caustics_tumbler_on.jpg) ![Amber carafe, caustics off](docs/images/caustics_amber_off.jpg) ![Amber carafe, caustics on](docs/images/caustics_amber_on.jpg) |
+| Caustics (beta), off then on | ![Cut-glass tumbler, caustics off](docs/images/caustics_tumbler_off.jpg) ![Cut-glass tumbler, caustics on](docs/images/caustics_tumbler_on.jpg) |
 
 For a **full walkthrough** of rendering modes, editor workflows, and feature screenshots, see the [User Guide](docs/user-guide.md).
 
@@ -145,7 +154,7 @@ For the architecture, bridge directory layout, and request/response protocol beh
 
 ## glTF Support
 
-**Reference scope:** The list below reflects what this renderer loads and displays. The **path tracer** is the authoritative PBR implementation — especially for ray-traced material evaluation, sampling, and new extensions (e.g. [KHR_materials_retroreflection](https://github.com/KhronosGroup/glTF/pull/2610)). The **rasterizer** is a preview path for interaction, not the primary material reference.
+**Reference scope:** The list below reflects what this renderer loads and displays. The **path tracer** is the authoritative PBR implementation — especially for ray-traced material evaluation, sampling, and new extensions (e.g. [KHR_materials_retroreflection](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_retroreflection)). The **rasterizer** is a preview path for interaction, not the primary material reference.
 
 ### Core
 
@@ -179,7 +188,7 @@ For the architecture, bridge directory layout, and request/response protocol beh
 - ✅ [KHR_materials_ior](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_ior)
 - ✅ [KHR_materials_iridescence](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_iridescence)
 - ✅ [KHR_materials_pbrSpecularGlossiness](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Archived/KHR_materials_pbrSpecularGlossiness)
-- 🧪 [KHR_materials_retroreflection](https://github.com/KhronosGroup/glTF/pull/2610)
+- ✅ [KHR_materials_retroreflection](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_retroreflection)
 - 🧪 [KHR_materials_scatter](https://github.com/KhronosGroup/glTF/pull/2579)
 - ✅ [KHR_materials_sheen](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_sheen)
 - ✅ [KHR_materials_specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular)

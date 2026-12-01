@@ -47,6 +47,47 @@ layout off). Each pair has a compile-time guard below.
 #define USE_UNIVERSAL 0
 #endif
 
+// Core-only build, a benchmark you switch by hand: change the 0 below to 1 and the path tracer shades with the Khronos core PBR
+// material alone (bsdf::evaluateCore, sampleCore, evaluateMisCore) and evaluates no extension, whatever the scene uses. Compare it
+// with the optimized shader on a scene that uses only the core (the Khronos Box) to see what the general BSDF costs.
+#ifndef GLTF_CORE_ONLY
+#define GLTF_CORE_ONLY 0
+#endif
+
+#if GLTF_CORE_ONLY
+// Every extension gate off, the ones the host set for the scene included
+#undef GLTF_USE_SPECULAR_GLOSSINESS
+#define GLTF_USE_SPECULAR_GLOSSINESS 0
+#undef GLTF_USE_IOR
+#define GLTF_USE_IOR 0
+#undef GLTF_USE_TRANSMISSION
+#define GLTF_USE_TRANSMISSION 0
+#undef GLTF_USE_VOLUME
+#define GLTF_USE_VOLUME 0
+#undef GLTF_USE_SCATTER
+#define GLTF_USE_SCATTER 0
+#undef GLTF_USE_CLEARCOAT
+#define GLTF_USE_CLEARCOAT 0
+#undef GLTF_USE_IRIDESCENCE
+#define GLTF_USE_IRIDESCENCE 0
+#undef GLTF_USE_ANISOTROPY
+#define GLTF_USE_ANISOTROPY 0
+#undef GLTF_USE_SHEEN
+#define GLTF_USE_SHEEN 0
+#undef GLTF_USE_DISPERSION
+#define GLTF_USE_DISPERSION 0
+#undef GLTF_USE_DIFFUSE_TRANSMISSION
+#define GLTF_USE_DIFFUSE_TRANSMISSION 0
+#undef GLTF_USE_RETROREFLECTION
+#define GLTF_USE_RETROREFLECTION 0
+#undef GLTF_USE_UNLIT
+#define GLTF_USE_UNLIT 0
+#undef GLTF_USE_SPECULAR
+#define GLTF_USE_SPECULAR 0
+#undef GLTF_USE_TEXTURE_TRANSFORM
+#define GLTF_USE_TEXTURE_TRANSFORM 0
+#endif
+
 // Make by default the GLTF_USE_X values the same as the MAT_EXT_X values
 // We split them, so that we can remove a functionality at compile time
 // without changing the struct layout (GltfShadeMaterial).

@@ -57,7 +57,8 @@ inline nvutils::CameraManipulator::Camera toManipulatorCamera(const nvvkgltf::Re
 }
 
 // Starts the viewport on a freshly loaded scene and fills the camera widget.
-//  - Starting view: the one saved with the file, else the first glTF camera, else a fit to the scene.
+//  - Starting view: the one saved with the file, else the first glTF camera, else a fit to the scene
+//    seen from +Z.
 //    It is also the widget's HOME.
 //  - The widget then holds only the user's view bookmarks of this scene (the .json next to the
 //    executable), exactly as saved. The scene's glTF cameras are not copied into it on load: they live in
@@ -78,9 +79,15 @@ inline void setupSceneView(std::shared_ptr<nvutils::CameraManipulator> cameraMan
   }
   else
   {
-    // Re-adjusting camera to fit the new scene
+    // No camera: look at the scene from +Z, the side a glTF asset faces, with +Y up. fit() keeps the
+    // direction it is given and only chooses the distance, so the view never depends on the previous scene.
     const nvutils::Bbox& sceneBbox = scene.getSceneBounds();
-    cameraManip->fit(sceneBbox.min(), sceneBbox.max(), true);
+    if(!sceneBbox.isEmpty())
+    {
+      const glm::dvec3 center = glm::dvec3(sceneBbox.center());
+      cameraManip->setLookat(center + glm::dvec3(0.0, 0.0, 1.0), center, glm::dvec3(0.0, 1.0, 0.0));
+    }
+    cameraManip->fit(sceneBbox.min(), sceneBbox.max(), true, false, cameraManip->getAspectRatio());
     // Planes follow the framing distance fit() just chose (see defaultClipPlanes)
     cameraManip->setClipPlanes(
         defaultClipPlanes(glm::length(cameraManip->getEye() - glm::dvec3(sceneBbox.center())), sceneBbox.radius()));

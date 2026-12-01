@@ -94,7 +94,7 @@ that colors the primary surface by how OMM traversal resolved it, using the fact
 evaluation only happens for "unknown" micro-triangles: OMM-opaque micro-triangles are committed by
 the hardware without any alpha work (green); "unknown" ones invoke the any-hit shader, which sets
 `payload.ommUnknown` (yellow); transparent ones are culled so those rays miss the mesh and show the
-environment behind. No baked micromap buffers are read by the shaders. Both techniques consult the
+environment behind. To also draw each micro-triangle's outline and the subdivision level, the debug view reads the micromap triangle records and the per-triangle micromap indices: `SceneOmm` uploads one `shaderio::OmmPrimitive` per render primitive (reached through `GltfScene::ommPrimitives`), and `ommDebugInfo()` in `shaders/common.h.slang` descends the extension's recursive sub-triangle order from the hit's barycentrics. Normal rendering never reads these. Both techniques consult the
 micromap: the RT pipeline through the pipeline flag above, the inline RayQuery technique through
 `USE_OMM`.
 

@@ -187,8 +187,10 @@ src/
 │                               #   dockSetup) and Windows > Reset UI Layout
 ├── ui_presentation_mode.cpp/hpp # Presentation mode (F11): hides panels + menu bar, borderless
 │                               #   full screen on the window's monitor; saves/restores both
-├── ui_status_bar.cpp/hpp       # Status bar along the bottom of the window: accumulation, speed,
-│                               #   denoiser, resolution and shader state (PathTracer::getStatus())
+├── ui_status_bar.cpp/hpp       # Status bar along the bottom of the window, for either renderer:
+│                               #   accumulation, speed, denoisers, resolution and shader state
+│                               #   (PathTracer::getStatus()), or GPU time, draws, DLSS-SR and
+│                               #   resolution (Rasterizer::getStatus())
 ├── ui_viewport_icons.cpp/hpp   # Glyphs of the lights and cameras (ImGui draw list over the viewport
 │                               #   image) and click-to-select: world-space wireframes, constant pixel size
 ├── ui_commands.cpp/hpp         # Command registry: every menu/toolbar/keyboard command and its
@@ -235,7 +237,7 @@ src/
 └── utils.hpp                   # Miscellaneous utilities
 
 shaders/
-├── gltf_pathtrace.slang        # Path tracer (compute + ray generation)
+├── gltf_pathtrace.slang        # Path tracer (compute + ray generation); walked through in pathtracer_walkthrough.md
 ├── gltf_raster.slang           # PBR rasterizer (vertex + fragment)
 ├── silhouette.comp.slang       # Selection edge detection
 ├── skinning.comp.slang         # GPU skinning
@@ -273,8 +275,29 @@ shaders/
 ├── gltf_eval_config.h          # GLTF_USE_* runtime behavior gates
 ├── gltf_scene_io.h.slang       # GltfShadeMaterial / GltfLight / GltfScene shaderio structs
 ├── gltf_vertex_access.h.slang  # Vertex buffer accessors
-└── gltf_material_eval.h.slang  # evaluateMaterial(): GltfShadeMaterial -> PbrMaterial
+└── gltf_material_eval.h.slang  # evaluateMaterial(): GltfShadeMaterial -> bsdf::Material; evaluateMaterialCore(): bsdf::MaterialCore, core glTF only
+
+shaders/bsdf/                   # The BSDF, in namespace `bsdf`, no dependency on nvpro_core2
+├── bsdf_math.h.slang           #   the formulas of the glTF spec: GGX, Smith, Fresnel, Charlie, refraction
+├── bsdf_core.h.slang           #   MaterialCore, evaluateCore, sampleCore: the Khronos core PBR material alone, small and cheap
+├── bsdf_thin_film.h.slang      #   KHR_materials_iridescence
+├── bsdf_volume.h.slang         #   the medium, Beer's law, the Henyey-Greenstein phase function
+├── bsdf_dispersion.h.slang     #   KHR_materials_dispersion by wavelength
+├── bsdf.h.slang                #   Material (extends MaterialCore), View, the six sampling lobes, evaluate
+├── bsdf_sample.h.slang         #   sample, evaluateMis (per-lobe MIS)
+└── bsdf_tables.h.slang         #   the albedo table lookups (the only part that reads a texture)
 ```
+Its conformance tests and the clause-by-clause coverage of the glTF material specification are in
+[tests/bsdf](../tests/bsdf/README.md).
+
+Every function in `shaders/bsdf/` carries a `// Core: ...` tag (the glTF 2.0 metallic-roughness material,
+Appendix B) or a `// Extension: KHR_materials_...` tag, and the table at the top of `bsdf.h.slang` maps each
+extension to its code, so `grep -rn "Extension: KHR_materials_sheen" shaders/bsdf` finds everything one
+extension adds. Keep the tags when adding a function; an untagged one is infrastructure.
+
+Two compile-time switches at the top of `shaders/bsdf/bsdf_math.h.slang` (`BSDF_MULTIPLE_SCATTERING`, `BSDF_DIFFUSE_COUPLING`, both 1) turn the
+multiple scattering and the diffuse's coupling to the specular off, to measure what each costs and how much light it adds. The path tracer
+recompiles its shader from disk, so editing the 1 is enough there; the rasterizer's shader is embedded and needs a rebuild.
 
 ---
 
@@ -333,10 +356,19 @@ only at exit). The variant LRU never evicts the universal entries.
   no-ops. The local version must be included first in every translation unit.
 - **`gltf_material_eval.h.slang`** uses its own guard (`GLTF_MATERIAL_EVAL_H`) because no
   upstream code transitively includes it.
-- `PbrMaterial` and the BSDF interface (`nvshaders/bsdf_functions.h.slang`) stay in
-  `nvpro_core2`. The local `evaluateMaterial()` initializes `PbrMaterial` with
-  `defaultPbrMaterial()` first, then overrides per extension — gating an extension off
-  safely leaves the corresponding BSDF fields at their neutral defaults.
+- The material and the BSDF are in-house (`shaders/bsdf/`): `evaluateMaterial()` returns a
+  `bsdf::Material`, the BSDF's inputs plus what goes with the material without being the BSDF
+  (emission, opacity, occlusion, the volume medium). It starts from `bsdf::Material mat = {};` (the members carry their defaults) and
+  overrides per extension — gating an extension off safely leaves the corresponding fields at
+  their neutral defaults. The BSDF works on vectors in the material's frame, so that frame must be
+  orthonormal: `evaluateMaterial()` sets it through `bsdf::setFrame()` and nowhere else, because the
+  mesh's tangent is not perpendicular to the normal everywhere (interpolation, non-uniform instance
+  scale); a raw tangent skews every lobe and gives the clearcoat a normal longer than 1, whose
+  distribution has a pole (`tests/bsdf/CONFORMANCE.md`, CORE-15). The rasterizer uses the same material and the same lobes: a punctual
+  light goes through `bsdf::evaluateReflection` and `bsdf::lobeValue`, the environment through `bsdf::ambient`
+  (`shaders/bsdf/bsdf_ambient.h.slang`), the six lobes' split sum over the prefiltered cubemaps. It treats a surface as a thin wall (it reads
+  `thickness` for the screen-space refraction and the absorption, and does not refract) and draws transmissive fragments in its second pass
+  only, where the capture of the opaque image exists (`tests/bsdf/CONFORMANCE.md`, RAS-* and AMB-*).
 - Struct members carry their defaults inline, so `GltfShadeMaterial m = {};` works; no
   parallel `default*()` helpers to keep in sync (see `shaders/gltf_scene_io.h.slang`).
 - Host-side layout is guarded by `static_assert`s in
@@ -411,12 +443,12 @@ bakes the per-texture sampler slot and format flags (`TextureSlotTable`) into `G
 `KHR_materials_scatter` is the most involved extension in the fork because it changes either the
 surface BSDF or the volume transport, depending on the material. Both branches live in the scatter
 block of [`gltf_material_eval.h.slang`](../shaders/gltf_material_eval.h.slang); the mode is
-selected by `PbrMaterial::thickness` (i.e. by `KHR_materials_volume`), matching the extension spec.
+selected by `bsdf::Material::thickness` (i.e. by `KHR_materials_volume`), matching the extension spec.
 
 - **Thin-walled** (no volume, or thickness 0). The spec turns the transmissive part of the
   dielectric base into a blend of the specular BTDF and a Lambertian BSDF that splits its energy
   between the two hemispheres by the scatter anisotropy. There is no dedicated scatter lobe in
-  `nvpro_core2`'s BSDF, so the block re-expresses that blend with the lobes that already exist. It
+  the BSDF, so the block re-expresses that blend with the lobes that already exist. It
   moves `transmission * scatterStrength` out of the specular BTDF into the diffuse bucket, then
   splits that bucket with `diffuseTransmissionFactor`. Note what the factor is: the forward share
   **of the whole diffuse bucket**, not the anisotropy's forward fraction — the bucket also holds
@@ -424,11 +456,11 @@ selected by `PbrMaterial::thickness` (i.e. by `KHR_materials_volume`), matching 
   Conflating the two is what makes the mapping wrong for `transmissionFactor < 1`, and it is only
   by coincidence correct at `transmissionFactor = 1`. Done that way the lobe weights match the
   spec exactly for any transmission, strength and anisotropy. The spec also gives the residual
-  specular BTDF and the diffuse reflection lobe *different* colors, and `PbrMaterial::baseColor`
-  alone can only carry one — hence `PbrMaterial::transmissionTint` in `nvpro_core2`, a
-  multiplier on the BTDF lobe that is `float3(1)` for every other material.
+  specular BTDF and the diffuse reflection lobe *different* colors, and `bsdf::Material::baseColor`
+  alone can only carry one — hence `bsdf::Material::transmissionColor`, the color of the BTDF lobe
+  (the base color for every other material).
 - **Volumetric** (thickness > 0). The surface BSDF is untouched; the block only derives
-  `PbrMaterial::scatterCoefficient` (σs) by splitting the `KHR_materials_volume` extinction with
+  `bsdf::Material::medium.scatterCoefficient` (σs) by splitting the `KHR_materials_volume` extinction with
   the Kulla-Conty single-scatter albedo. The transport that consumes it is
   `handleVolumeScatter()` in [`pathtrace_functions.h.slang`](../shaders/pathtrace_functions.h.slang).
 
@@ -446,15 +478,22 @@ Some things about the transport are worth knowing before touching it:
   high-albedo medium keeps the throughput near 1, so the surface cap would cull fully energetic
   paths at every scatter event and the medium would render far too dark. The cap must stay below
   1 all the same: without roulette such a path never terminates.
-- Surfaces with a diffuse transmission lobe are lit from **both** hemispheres, so `sampleLights()`
-  takes a flag that disables the punctual-light hemisphere rejection in
-  `singleLightContribution()`. Without it, a light behind a backlit leaf or sheet contributes
+- Surfaces with a transmitting lobe (diffuse or specular) are lit from **both** hemispheres, so
+  `sampleLights()` takes a flag that disables the punctual-light hemisphere rejection in
+  `singleLightContribution()`, and the rasterizer's light loop does the same. Both go through
+  `lightCullNormal()` (`common.h.slang`). Without it, a light behind a backlit leaf or sheet contributes
   nothing. For the same reason `SceneRtx` disables back-face culling on them (`getInstanceFlag()`):
   a diffusely transmitted ray reaches the far wall of a closed object from behind.
 - Straight-through shadow transmission (`getShadowTransmission()`) only passes the **specular**
   part of the transmission, so in thin-walled mode it is scaled by `1 - scatterStrength`. It samples
   the transmission and scatter-strength textures at the hit, so a shadow ray agrees with
   `evaluateMaterial()` texel by texel.
+- A medium is bounded by the flat triangles, but a faceted mesh stands for the smooth surface its
+  shading normals describe. Where a dense medium (a mean free path far below the triangle size, such
+  as skin) would show every facet, the length a shadow ray travels inside the medium to reach the
+  surface is scaled to the smooth one (`boundaryLengthScale()`), and the shadow ray's Fresnel reads
+  the shading normal. The path's own free flight is deliberately not scaled: in a back-lit region its
+  rays meet the surface at grazing angles, where the per-facet ratio swings and prints the mesh edges.
 - The thickness texture is a rasterizer-only stand-in for the path length through the medium:
   `evaluateMaterial()` applies it under `RASTER_PIPELINE` only. In the path tracer the ray measures
   that length, and `thicknessFactor` alone selects thin-walled vs. volume. It is also what makes a
@@ -492,8 +531,10 @@ without volumetric transport.
 3. Add `GLTF_USE_<NAME>` in [`gltf_eval_config.h`](../shaders/gltf_eval_config.h) (default
    `MAT_EXT_<NAME>`) and the matching `#error` guard.
 4. In [`gltf_material_eval.h.slang`](../shaders/gltf_material_eval.h.slang), add the evaluation
-   block inside `#if GLTF_USE_<NAME>`, overriding the relevant `PbrMaterial` fields. Respect
-   the existing block order (volume block runs before IOR, etc.).
+   block inside `#if GLTF_USE_<NAME>`, overriding the relevant `bsdf::Material` fields. Respect
+   the existing block order (volume block runs before IOR, etc.). If the extension adds a lobe or a
+   term to the BSDF itself, put it in [`shaders/bsdf/`](../shaders/bsdf), tag each function
+   `// Extension: KHR_materials_<name>` and add its row to the table at the top of `bsdf.h.slang`.
 5. In [`src/gltf_material_cache.cpp`](../src/gltf_material_cache.cpp), add the matching CPU-side
    population block under `#if MAT_EXT_<NAME>` — layout only; never toggle `MAT_EXT_*` at runtime.
 6. In [`src/scene_feature_detection.cpp`](../src/scene_feature_detection.cpp) and
@@ -515,10 +556,10 @@ checklist differs from the PBR pattern above:
    as PBR, but **no** `gltf_eval_config.h` / `gltf_material_eval.h.slang` entry needed).
 2. Add a `GBuffer` slot to `OutputImage` enum (`shaders/shaderio.h`) and the matching `VkFormat`
    to `kRrInnerFormats[]` (`src/dlss.cpp`).
-3. Write the slot in `processPixel` (`shaders/gltf_pathtrace.slang`) inside the first-hit block,
-   guarded by `USE_DLSS_SHADER && MAT_EXT_<NAME>`. Propagate through `GuideScratch` →
-   `GuideOutput` → `packSampleResult` (`shaders/pathtrace_functions.h.slang`) if the value needs
-   to survive path tracing.
+3. Capture the value at the camera ray's first hit in `captureFirstHit`
+   (`shaders/gltf_pathtrace.slang`), guarded by `MAT_EXT_<NAME>`, into `GuideScratch`; carry it
+   through `GuideOutput` in `packSampleResult` (`shaders/pathtrace_functions.h.slang`); and write
+   the slot in the `USE_DLSS_SHADER` block of `processPixel`.
 4. Register the new slot in `kRrSlots[]` (`src/renderer_pathtracer.cpp`) so it is wired into
    the `outImages` bindless array.
 5. Wire the new NGX input in `Dlss::evaluateNr()` or the appropriate evaluate function
@@ -593,8 +634,8 @@ gizmo or by an animation from committing once per frame. `GltfRenderer::updateHd
 The image, its alias table and the cubes are all stored in the **environment's own frame**. One
 orientation, `SceneFrameInfo::envRotation` — a unit quaternion, `OMI_environment_sky`'s `rotation`
 verbatim — takes that frame to world. Every lookup brings a world direction into it with
-`quatRotateInverse` (`nvshaders/functions.h.slang`), and nvpro_core2's raster IBL (`evalKhronosIBL`)
-and `HdrEnvDome::draw` take the same quaternion. Rotating the environment therefore never re-bakes;
+`quatRotateInverse` (`nvshaders/functions.h.slang`), and the rasterizer's environment (`RasterEnvironment` in
+`gltf_raster.slang`) and `HdrEnvDome::draw` take the same quaternion. Rotating the environment therefore never re-bakes;
 only the physical sky does, when the sun moves relative to it.
 
 ### Two fields: lighting and background

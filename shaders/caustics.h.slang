@@ -49,25 +49,25 @@
 static const float CAUSTIC_MAX_ROUGHNESS = 0.1F;
 static const int   CAUSTIC_MAX_DEPTH     = 16;  // Casters a photon follows before it is given up
 
-bool isCausticCaster(PbrMaterial m)
+bool isCausticCaster(bsdf::Material m)
 {
   // Diffuse reflection weight in the glTF layering: what is neither metal nor transmitted
-  const float diffuse = (1.0F - m.metallic) * (1.0F - m.transmission);
+  const float diffuse = (1.0F - m.core.metallic) * (1.0F - m.transmission);
   // Thin-walled transmission (no thickness: a window pane) bends nothing: light goes straight through, which the
   // path tracer's light samples handle without noise. Making it a caster would hand all the light seen through
   // every window to the photons.
   const bool thinWalled = m.transmission > 0.0F && m.thickness <= 0.0F;
-  return !thinWalled && max(m.roughness.x, m.roughness.y) <= CAUSTIC_MAX_ROUGHNESS && diffuse <= 1e-3F
-         && m.clearcoat <= 0.0F && m.diffuseTransmissionFactor <= 0.0F && all(m.sheenColor <= float3(0.0F))
-         && all(m.scatterCoefficient <= float3(0.0F)) && m.opacity >= 1.0F;
+  return !thinWalled && max(m.core.alpha.x, m.core.alpha.y) <= CAUSTIC_MAX_ROUGHNESS && diffuse <= 1e-3F
+         && m.clearcoat <= 0.0F && m.diffuseTransmission <= 0.0F && all(m.sheenColor <= float3(0.0F))
+         && all(m.medium.scatterCoefficient <= float3(0.0F)) && m.core.opacity >= 1.0F;
 }
 
 // A thin-walled pane (transmission, no thickness, smooth): not a caster, since it bends nothing, but a photon goes
 // through it on its way to the casters behind (a window between the sun and a glass ball) instead of landing on it.
-bool isCausticThinPane(PbrMaterial m)
+bool isCausticThinPane(bsdf::Material m)
 {
-  return m.transmission > 0.0F && m.thickness <= 0.0F && max(m.roughness.x, m.roughness.y) <= CAUSTIC_MAX_ROUGHNESS
-         && m.opacity >= 1.0F;
+  return m.transmission > 0.0F && m.thickness <= 0.0F && max(m.core.alpha.x, m.core.alpha.y) <= CAUSTIC_MAX_ROUGHNESS
+         && m.core.opacity >= 1.0F;
 }
 
 // The same question for a surface a shadow ray crosses: evaluate the material there, at texture
@@ -400,7 +400,7 @@ void causticAtomicAdd(uint* address, float value)
 // The photon reached a receiver `hit` through casters: connect it to the camera and add what the
 // pixel there sees to the frame's splat buffer. The receiver has to be what the camera sees
 // directly -- the partition above gave the other paths to path tracing.
-void causticSplat(IRaytracer raytracer, HitState hit, PbrMaterial mat, float3 photonDirection, float3 flux, inout uint seed)
+void causticSplat(IRaytracer raytracer, HitState hit, bsdf::Material mat, float3 photonDirection, float3 flux, inout uint seed)
 {
   CausticParams*  causticParams = pushConst.caustics;
   SceneFrameInfo* frameInfo     = pushConst.frameInfo;
@@ -470,12 +470,7 @@ void causticSplat(IRaytracer raytracer, HitState hit, PbrMaterial mat, float3 ph
 
   // The material toward the camera. k1 plays the view, k2 the light: the BSDF is reciprocal, and
   // the cosine it returns is then the one at the receiver toward the camera, which the measure needs.
-  BsdfEvaluateData evalData;
-  evalData.k1 = -photonDirection;
-  evalData.k2 = toCamera;
-  evalData.xi = float3(rand(seed), rand(seed), rand(seed));
-  bsdfEvaluate(evalData, mat);
-  const float3 response = evalData.bsdf_diffuse + evalData.bsdf_glossy;
+  const float3 response = bsdf::evaluate(mat, bsdf::makeView(mat, -photonDirection, bsdf::noAlbedos()), toCamera, bsdf::NoAlbedoTable());
   if(!any(response > 0.0F))
     return;
 
@@ -486,9 +481,9 @@ void causticSplat(IRaytracer raytracer, HitState hit, PbrMaterial mat, float3 ph
   const float filmArea   = 4.0F * abs(frameInfo->projInv[0][0] * frameInfo->projInv[1][1]);
   const float importance = imageSize.x * imageSize.y / (filmArea * dist * dist * cosCamera * cosCamera * cosCamera);
 
-  const float3 value = flux * response * importance * causticAdjoint(-photonDirection, toCamera, mat.N, hit.geonrm);
-  const uint2  pixel = min(uint2(film * imageSize), pushConst.renderSize - 1);
-  uint*        splat = causticParams->splats + (pixel.y * pushConst.renderSize.x + pixel.x) * 3;
+  const float3 value = flux * response * importance * causticAdjoint(-photonDirection, toCamera, mat.core.frame.N, hit.geonrm);
+  const uint2 pixel = min(uint2(film * imageSize), pushConst.renderSize - 1);
+  uint*       splat = causticParams->splats + (pixel.y * pushConst.renderSize.x + pixel.x) * 3;
   causticAtomicAdd(splat + 0, value.x);
   causticAtomicAdd(splat + 1, value.y);
   causticAtomicAdd(splat + 2, value.z);
@@ -597,7 +592,7 @@ float causticGatherRadius(float3 position, float3 normal)
 // each photon instead, since the highlight depends on where each came from. Returns false, early, when the
 // disk holds more than gatherMax photons: the caller shrinks it. `unlimited` (the last try) never gives up: a
 // disk that is never small enough must not lose its energy.
-bool causticSum<let SHINY : int>(HitState hit, PbrMaterial mat, float3 outgoing, float radius, bool unlimited, inout uint seed, out float3 sum, out float3 fromSum)
+bool causticSum<let SHINY : int>(HitState hit, bsdf::Material mat, float3 outgoing, float radius, bool unlimited, inout uint seed, out float3 sum, out float3 fromSum)
 {
   CausticParams* causticParams = pushConst.caustics;
   const float    radiusSquared = radius * radius;
@@ -605,7 +600,7 @@ bool causticSum<let SHINY : int>(HitState hit, PbrMaterial mat, float3 outgoing,
   fromSum                      = float3(0.0F);  // Rough: the directions the flux came from, weighted by it
   int3 lowest, highest;
   causticCellRange(hit.pos, hit.geonrm, radius, lowest, highest);
-  const bool  transmissive = mat.diffuseTransmissionFactor > 0.0F || mat.transmission > 0.0F;
+  const bool  transmissive = mat.diffuseTransmission > 0.0F || mat.transmission > 0.0F;
   const float strideShift  = rand(seed);  // Where a crowded cell's stride starts, the same for every cell of this sum
   int         count        = 0;
   for(int z = lowest.z; z <= highest.z; z++)
@@ -642,13 +637,8 @@ bool causticSum<let SHINY : int>(HitState hit, PbrMaterial mat, float3 outgoing,
           const float3 flux   = causticUnpackFlux(photon.flux);
           if(SHINY != 0)
           {
-            BsdfEvaluateData evalData;
-            evalData.k1 = from;
-            evalData.k2 = outgoing;
-            evalData.xi = float3(rand(seed), rand(seed), rand(seed));
-            bsdfEvaluate(evalData, mat);
-            const float3 response = evalData.bsdf_diffuse + evalData.bsdf_glossy;  // BSDF times the cosine toward `outgoing`
-            sum += flux * response * (weight * causticAdjoint(from, outgoing, mat.N, hit.geonrm));
+            const float3 response = bsdf::evaluate(mat, bsdf::makeView(mat, from, bsdf::noAlbedos()), outgoing, bsdf::NoAlbedoTable());  // BSDF times the cosine toward `outgoing`
+            sum += flux * response * (weight * causticAdjoint(from, outgoing, mat.core.frame.N, hit.geonrm));
           }
           else
           {
@@ -666,17 +656,17 @@ bool causticSum<let SHINY : int>(HitState hit, PbrMaterial mat, float3 outgoing,
 // that followed casters, normalized by the photons of the frame. Where the caustic is bright the disk holds
 // many photons: it shrinks, by halves of its area, until it holds no more than gatherMax, so the cores of a
 // caustic keep their sharpness and the cost of a gather is bounded.
-float3 causticGather(HitState hit, PbrMaterial mat, float3 outgoing, inout uint seed)
+float3 causticGather(HitState hit, bsdf::Material mat, float3 outgoing, inout uint seed)
 {
   CausticParams* causticParams = pushConst.caustics;
-  const float    cosOutgoing   = dot(mat.N, outgoing);
+  const float    cosOutgoing   = dot(mat.core.frame.N, outgoing);
   if(causticParams->photonCount == 0 || cosOutgoing <= 1e-4F)
     return float3(0.0F);
 
   // A transmissive receiver (a leaf) gets photons from both sides: the mean direction of those means nothing, so it
   // evaluates its BSDF for each photon, like a shiny one
-  const bool transmissive = mat.diffuseTransmissionFactor > 0.0F || mat.transmission > 0.0F;
-  const bool shiny        = transmissive || max(mat.roughness.x, mat.roughness.y) < CAUSTIC_SHINY_ROUGHNESS;
+  const bool transmissive = mat.diffuseTransmission > 0.0F || mat.transmission > 0.0F;
+  const bool shiny        = transmissive || max(mat.core.alpha.x, mat.core.alpha.y) < CAUSTIC_SHINY_ROUGHNESS;
   // The disk covers a few cells at most (a receiver far from the casters, in a grid sized for them, would read
   // hundreds): the cost of a gather is bounded, and a farther receiver is noisier instead
   float  radius = min(causticGatherRadius(hit.pos, hit.geonrm), CAUSTIC_MAX_RADIUS_CELLS * causticParams->cellSize);
@@ -698,13 +688,9 @@ float3 causticGather(HitState hit, PbrMaterial mat, float3 outgoing, inout uint 
     const float fromLength = length(fromSum);
     if(fromLength <= 0.0F)
       return float3(0.0F);
-    const float3     from = fromSum / fromLength;
-    BsdfEvaluateData evalData;
-    evalData.k1 = from;
-    evalData.k2 = outgoing;
-    evalData.xi = float3(rand(seed), rand(seed), rand(seed));
-    bsdfEvaluate(evalData, mat);
-    sum *= (evalData.bsdf_diffuse + evalData.bsdf_glossy) * causticAdjoint(from, outgoing, mat.N, hit.geonrm);
+    const float3 from = fromSum / fromLength;
+    sum *= bsdf::evaluate(mat, bsdf::makeView(mat, from, bsdf::noAlbedos()), outgoing, bsdf::NoAlbedoTable())
+           * causticAdjoint(from, outgoing, mat.core.frame.N, hit.geonrm);
   }
   // 2 / (pi r^2) normalizes the kernel. The response carries the shading cosine toward `outgoing` and the adjoint
   // the ratio of the geometric one to it: a radiance has the geometric one in neither, so divide by it
@@ -714,7 +700,7 @@ float3 causticGather(HitState hit, PbrMaterial mat, float3 outgoing, inout uint 
 
 // The photon landed on a receiver after crossing casters: keep it in the map (one slot per photon: a photon that
 // goes on through a pane and lands again keeps the later place), and splat it to the camera
-void causticLand(IRaytracer raytracer, uint slot, bool hasMap, HitState hit, PbrMaterial mat, float3 travel, float3 flux, inout uint seed)
+void causticLand(IRaytracer raytracer, uint slot, bool hasMap, HitState hit, bsdf::Material mat, float3 travel, float3 flux, inout uint seed)
 {
   if(hasMap)
     causticStore(slot, hit.pos, travel, flux * float(pushConst.caustics->photonCount));
@@ -747,6 +733,9 @@ void tracePhoton(IRaytracer raytracer, inout uint seed, float2 aim, uint slot)
   ray.TMax      = INFINITE;
   float3 flux   = emission.flux;
   int    chain  = 0;  // Casters crossed so far
+#if GLTF_USE_DISPERSION
+  float wavelength = 0.0F;  // nm, taken at the first dispersive glass the photon refracts into; 0 = not yet (like a path's)
+#endif
 
 #if GLTF_USE_TRANSMISSION || GLTF_USE_VOLUME
   bool isInside = false;
@@ -774,13 +763,13 @@ void tracePhoton(IRaytracer raytracer, inout uint seed, float2 aim, uint slot)
     if(payload.hitT == INFINITE)
       return;
 
-    PbrMaterial mat;
+    bsdf::Material mat;
     if(hitPlane)
     {
       if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneInfinitePlaneShadowCatcher))
         return;  // a catcher shows shadows, not light
-      mat = defaultPbrMaterial(frameInfo->infinitePlaneBaseColor, frameInfo->infinitePlaneMetallic,
-                               frameInfo->infinitePlaneRoughness, hit.nrm, hit.nrm);
+      mat = bsdf::makeMaterial(frameInfo->infinitePlaneBaseColor, frameInfo->infinitePlaneMetallic,
+                               frameInfo->infinitePlaneRoughness, hit.nrm);
     }
     else
     {
@@ -812,16 +801,14 @@ void tracePhoton(IRaytracer raytracer, inout uint seed, float2 aim, uint slot)
     {
       if(chain > 0)
         causticLand(raytracer, slot, hasMap, hit, mat, ray.Direction, flux, seed);
-      BsdfSampleData paneSample;
-      paneSample.k1 = -ray.Direction;
-      paneSample.xi = float3(rand(seed), rand(seed), rand(seed));
-      bsdfSample(paneSample, mat);
-      if((paneSample.event_type & BSDF_EVENT_TRANSMISSION) == 0)
+      const bsdf::SampleResult paneSample = bsdf::sample(mat, bsdf::makeView(mat, -ray.Direction, bsdf::noAlbedos()),
+                                                         float3(rand(seed), rand(seed), rand(seed)), bsdf::NoAlbedoTable());
+      if((paneSample.event & bsdf::kEventTransmission) == 0)
         return;
-      flux *= paneSample.bsdf_over_pdf;
-      const float3 paneOffset = dot(paneSample.k2, hit.geonrm) > 0.0F ? hit.geonrm : -hit.geonrm;
+      flux *= paneSample.weight;
+      const float3 paneOffset = dot(paneSample.L, hit.geonrm) > 0.0F ? hit.geonrm : -hit.geonrm;
       ray.Origin              = safeOffsetRay(hit.pos, paneOffset, hit.offsetDistance);
-      ray.Direction           = paneSample.k2;
+      ray.Direction           = paneSample.L;
       continue;
     }
 
@@ -832,17 +819,26 @@ void tracePhoton(IRaytracer raytracer, inout uint seed, float2 aim, uint slot)
       return;  // a photon that has not met a caster is not a caustic: the other estimator has it
     }
 
-    // A caster: scatter like the path tracer would, in the direction the photon travels
-    BsdfSampleData sampleData;
-    sampleData.k1 = -ray.Direction;
-    sampleData.xi = float3(rand(seed), rand(seed), rand(seed));
-    bsdfSample(sampleData, mat);
-    if(sampleData.event_type == BSDF_EVENT_ABSORB)
+    // A caster: scatter like the path tracer would, in the direction the photon travels. A photon that reaches dispersive glass takes
+    // a wavelength there and keeps it if it refracts (bsdf::takeWavelength), so the glass splits the light by wavelength.
+#if GLTF_USE_DISPERSION
+    mat.wavelength             = wavelength;
+    const bool takesWavelength = bsdf::needsWavelength(mat, wavelength);
+    if(takesWavelength)
+      bsdf::takeWavelength(mat, rand(seed));
+#endif
+    const bsdf::SampleResult sampleData = bsdf::sample(mat, bsdf::makeView(mat, -ray.Direction, bsdf::noAlbedos()),
+                                                       float3(rand(seed), rand(seed), rand(seed)), bsdf::NoAlbedoTable());
+    if(sampleData.event == bsdf::kEventNone)
       return;
-    flux *= sampleData.bsdf_over_pdf * causticAdjoint(-ray.Direction, sampleData.k2, mat.N, hit.geonrm);
+    flux *= sampleData.weight * causticAdjoint(-ray.Direction, sampleData.L, mat.core.frame.N, hit.geonrm);
+#if GLTF_USE_DISPERSION
+    if(takesWavelength && sampleData.event == bsdf::kEventGlossyTransmission)
+      wavelength = mat.wavelength;
+#endif
 
 #if GLTF_USE_TRANSMISSION
-    if((sampleData.event_type & BSDF_EVENT_TRANSMISSION) != 0 && mat.thickness > 0.0F)
+    if((sampleData.event & bsdf::kEventTransmission) != 0 && mat.thickness > 0.0F)
     {
       isInside = !isInside;
 #if GLTF_USE_VOLUME
@@ -852,9 +848,9 @@ void tracePhoton(IRaytracer raytracer, inout uint seed, float2 aim, uint slot)
     }
 #endif
 
-    const float3 offsetDir = dot(sampleData.k2, hit.geonrm) > 0.0F ? hit.geonrm : -hit.geonrm;
+    const float3 offsetDir = dot(sampleData.L, hit.geonrm) > 0.0F ? hit.geonrm : -hit.geonrm;
     ray.Origin             = safeOffsetRay(hit.pos, offsetDir, hit.offsetDistance);
-    ray.Direction          = sampleData.k2;
+    ray.Direction          = sampleData.L;
     chain++;
   }
 }
@@ -878,10 +874,7 @@ float2 causticAim(uint index)
 // The photon pass: one thread, one photon. It runs before the frame's paths, which add the splats
 // it leaves to their pixels (processPixel).
 //-----------------------------------------------------------------------
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void causticMain(uint3 threadIdx: SV_DispatchThreadID)
-{
+[shader("compute")][numthreads(64, 1, 1)] void causticMain(uint3 threadIdx : SV_DispatchThreadID) {
   RAYQUERY_USE_OPACITY_MICROMAP(causticMain);
   if(threadIdx.x >= pushConst.caustics->photonCount)
     return;

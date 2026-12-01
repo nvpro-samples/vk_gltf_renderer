@@ -294,7 +294,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_BINARY_DIR}/${PROJECT
 file(GLOB_RECURSE _ALL_SLANG_FILES "shaders/*.slang")
 list(FILTER _ALL_SLANG_FILES EXCLUDE REGEX ".*\\.h\\.slang$")
 set(SHADER_SRC_SLANG_FILES ${_ALL_SLANG_FILES})
-file(GLOB SHADER_H_FILES "shaders/*.h" "shaders/*.h.slang")
+file(GLOB SHADER_H_FILES "shaders/*.h" "shaders/*.h.slang" "shaders/bsdf/*.h.slang")
 
 # Shared shaders from nvshaders (tonemapper, sky, HDR processing).
 set(SHADER_SHARED_SLANG_FILES

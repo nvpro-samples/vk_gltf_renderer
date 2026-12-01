@@ -326,6 +326,55 @@ bool Rasterizer::onUIRender(Resources& resources)
   return changed;
 }
 
+//--------------------------------------------------------------------------------------------------
+// The raster frame as the status bar reports it: its cost, what it draws, DLSS-SR and the sizes.
+Rasterizer::Status Rasterizer::getStatus(const Resources& resources) const
+{
+  Status status{
+      .rasterMs         = averageGpuMs("Raster"),
+      .transmissionPass = m_sceneHasTransmission,
+      .wireframe        = resources.settings.wireframe,
+      .renderSize       = m_renderSize.width > 0 ? m_renderSize : resources.gBuffers.getSize(),
+      .outputSize       = resources.gBuffers.getSize(),
+  };
+
+  if(const nvvkgltf::Scene* scene = resources.getScene())
+  {
+    const std::vector<nvvkgltf::RenderNode>&      renderNodes = scene->getRenderNodes();
+    const std::vector<nvvkgltf::RenderPrimitive>& primitives  = scene->getRenderPrimitives();
+    const std::vector<uint32_t>&                  nodeIDs     = scene->getShadedNodes(nvvkgltf::Scene::eRasterAll);
+    for(size_t i = 0; i < nodeIDs.size(); i++)
+    {
+      const nvvkgltf::RenderNode& renderNode = renderNodes[nodeIDs[i]];
+      if(!renderNode.visible)  // as renderNodes() skips it
+        continue;
+      ++status.draws;
+      status.triangles += primitives[renderNode.renderPrimID].indexCount / 3;
+    }
+  }
+
+#if defined(USE_DLSS)
+  if(m_dlss && m_dlss->state() != Dlss::State::eOff)
+  {
+    status.dlssMode = Dlss::qualityName(m_dlss->getQuality());
+    switch(m_dlss->state())
+    {
+      case Dlss::State::eActive:
+        status.dlss = DlssState::eRunning;
+        break;
+      case Dlss::State::eUnsupported:
+        status.dlss = DlssState::eUnsupported;
+        break;
+      default:
+        status.dlss = DlssState::eStarting;
+        break;
+    }
+  }
+#endif
+
+  return status;
+}
+
 namespace {
 
 // Where the rasterizer renders this frame: outer GBuffer (DLSS off / build), or the inner
@@ -444,6 +493,7 @@ void Rasterizer::onRender(VkCommandBuffer cmd, Resources& resources)
 #else
   const RasterTargets targets = makeOuterTargets(resources);
 #endif
+  m_renderSize = targets.extent;
 
   // Sky / HDR dome write into the color sink (storage image). Both targets are in GENERAL
   // layout coming in (DLSS color was created in GENERAL; eImgRendered is returned to GENERAL

@@ -304,8 +304,9 @@ public:
     eDepth,
   };
 
-  Quality getQuality() const;
-  bool    isFallback() const;  // true when the inner GBuffer holds only motion (HW unavailable)
+  Quality            getQuality() const;
+  static const char* qualityName(Quality quality);  // short label: "DLAA", "Quality", ... ("Off" for eOff)
+  bool               isFallback() const;            // true when the inner GBuffer holds only motion (HW unavailable)
 
   // Typed SR attachment access.
   VkImage     getSrImage(SrSlot slot) const;

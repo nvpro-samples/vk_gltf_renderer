@@ -183,16 +183,16 @@ struct VolumeMedium
   float32_t  scatterAnisotropy;   // g
 };
 
-VolumeMedium makeVolumeMedium(PbrMaterial pbrMat)
+VolumeMedium makeVolumeMedium(bsdf::Material mat)
 {
   // sigma_t is the total extinction (KHR_materials_volume) and sigma_s the scattering part of it
   // (KHR_materials_scatter), so the difference is the absorption. Done in full precision here.
-  float3       sigmaT = volumeExtinctionCoefficient(pbrMat);
-  float3       sigmaS = min(pbrMat.scatterCoefficient, sigmaT);
+  float3       sigmaT = bsdf::extinctionCoefficient(mat.medium);
+  float3       sigmaS = min(mat.medium.scatterCoefficient, sigmaT);
   VolumeMedium medium;
   medium.absorption         = float32_t3(sigmaT - sigmaS);
   medium.scatterCoefficient = float32_t3(sigmaS);
-  medium.scatterAnisotropy  = float32_t(pbrMat.scatterAnisotropy);
+  medium.scatterAnisotropy  = float32_t(mat.medium.scatterAnisotropy);
   return medium;
 }
 
@@ -350,10 +350,27 @@ float4 sampleShadowTexture(GltfRenderPrimitive renderPrim, GltfTextureInfo texIn
                                                                        uv, 0.0f);
 }
 
+// The length a ray inside a medium travels to its boundary, corrected to the smooth surface the triangle
+// stands for. The ray meets the flat triangle, but a point at depth d under the shading surface is d / cosShading
+// from it along the ray, and d / cosGeometric from the flat triangle: so the length scales by cosGeometric / cosShading.
+// Without it a dense medium (a mean free path far below the triangle size) shows each facet, since its light
+// goes in and out within the first few free paths, and those depend on this length. Clamped: the smooth
+// surface is only an approximation at a grazing angle.
+float boundaryLengthScale(float3 geometricNormal, float3 shadingNormal, float3 rayDirection)
+{
+  const float cosGeometric = abs(dot(rayDirection, geometricNormal));
+  // The floor is relative to cosGeometric, so two normals that agree give a scale of exactly 1, grazing or not
+  const float cosShading = max(abs(dot(rayDirection, shadingNormal)), min(cosGeometric, 0.05F));
+  return clamp(cosGeometric / cosShading, 0.5F, 2.0F);
+}
+
 //-----------------------------------------------------------------------
 // Calculate the transmission of a ray through a surface. The medium behind the surface is the
 // caller's to apply (shadowMediumTransmittance); crossing a volume boundary flips `isInside`, and
 // entering one sets `extinction` to the medium the ray travels through next.
+// `lengthScale` is boundaryLengthScale() for the segment the ray travelled inside a medium to reach
+// this surface (1 when it was not inside one, or the mesh has no normals): the caller scales that
+// segment by it. Both normals are read here once, for it and for the Fresnel term below.
 //-----------------------------------------------------------------------
 float3 getShadowTransmission(GltfRenderNode      renderNode,
                              GltfRenderPrimitive renderPrim,
@@ -363,8 +380,10 @@ float3 getShadowTransmission(GltfRenderNode      renderNode,
                              float3              rayDirection,
                              inout bool          isInside,
                              inout float3        extinction,
+                             out float           lengthScale,
                              bool                blockCasters = false)
 {
+  lengthScale = 1.0F;
 #if !GLTF_USE_TRANSMISSION
   return float3(0.0);
 #else
@@ -423,22 +442,36 @@ float3 getShadowTransmission(GltfRenderNode      renderNode,
     return float3(0.0);
   }
 
+  // The shading normal, so the Fresnel of the crossing varies smoothly over a faceted mesh as the
+  // BSDF's does; the geometric normal is the fallback of a mesh without normals.
   float3 normal;
+  if(hasVertexNormal(renderPrim))
+  {
+    normal = normalize(float3(mul(worldToObject, getInterpolatedVertexNormal(renderPrim, indices, barycentrics)).xyz));
+    // The length is corrected only where this surface bounds the medium the ray was in: a thin sheet
+    // (thickness 0) inside it does not, and its normals must not change that medium's absorption.
+    // The flat triangle's normal is needed only for this.
+    if(isInside && thickness > 0.0)
+    {
+      float3 v0 = getVertexPosition(renderPrim, indices.x);
+      float3 v1 = getVertexPosition(renderPrim, indices.y);
+      float3 v2 = getVertexPosition(renderPrim, indices.z);
+      lengthScale = boundaryLengthScale(normalize(float3(mul(worldToObject, cross(v1 - v0, v2 - v0)).xyz)), normal, rayDirection);
+    }
+  }
+  else
   {
     float3 v0 = getVertexPosition(renderPrim, indices.x);
     float3 v1 = getVertexPosition(renderPrim, indices.y);
     float3 v2 = getVertexPosition(renderPrim, indices.z);
-    float3 e1 = v1 - v0;
-    float3 e2 = v2 - v0;
-    normal    = normalize(cross(e1, e2));
-    normal    = normalize(float3(mul(worldToObject, normal).xyz));
+    normal    = normalize(float3(mul(worldToObject, cross(v1 - v0, v2 - v0)).xyz));
   }
 
   float cosTheta = abs(dot(rayDirection, normal));
 #if GLTF_USE_IOR
-  float fresnel = schlickFresnel(mat.ior, cosTheta);
+  float fresnel = bsdf::schlick(bsdf::dielectricF0(mat.ior), 1.0F, cosTheta);
 #else
-  float fresnel = schlickFresnel(1.5F, cosTheta);
+  float fresnel = bsdf::schlick(bsdf::dielectricF0(1.5F), 1.0F, cosTheta);
 #endif
 
   float3 currentTransmission = tFactor * mat.pbrBaseColorFactor.rgb;
@@ -454,7 +487,7 @@ float3 getShadowTransmission(GltfRenderNode      renderNode,
       // and over-darken the ray). The same call as the path's medium (makeVolumeMedium), so the
       // shadow ray sees the medium the random walk does. CPU sanitizes attenuationDistance to
       // FLT_MAX for the spec-invalid value 0; dividing by FLT_MAX gives ~0 (= no attenuation).
-      extinction = volumeExtinctionCoefficient(mat.attenuationColor, mat.attenuationDistance);
+      extinction = bsdf::extinctionCoefficient(mat.attenuationColor, mat.attenuationDistance);
     }
     isInside = !isInside;
   }
@@ -728,9 +761,11 @@ float computeEmitterHitMisWeight(float lastSamplePdf, float3 radiance, float3 ge
 
 // `normal` is used to reject punctual lights that sit below the surface's hemisphere.
 // `lightsFromBothSides` disables that rejection for shading points that receive light from the
-// back hemisphere as well: volume scattering events, and surfaces with a diffuse transmission
-// lobe (KHR_materials_diffuse_transmission, and the thin-walled mode of KHR_materials_scatter --
-// a backlit leaf or sheet of paper is exactly the case those describe).
+// back hemisphere as well: volume scattering events, and surfaces with a transmitting lobe: the
+// diffuse transmission (KHR_materials_diffuse_transmission, and the thin-walled mode of
+// KHR_materials_scatter -- a backlit leaf or sheet of paper) and the specular BTDF
+// (KHR_materials_transmission), whose sampled directions below the surface need the light sample's
+// share of the MIS weight.
 void sampleLights(in float3       pos,
                   float3          normal,
                   in float3       worldRayDirection,
@@ -778,14 +813,9 @@ void sampleLights(in float3       pos,
       GltfLight light        = getPunctualLight(lightIndex);
 
       // singleLightContribution() drops any punctual light below the hemisphere of the normal it
-      // is given. When the shading point is lit from both sides, hand it a normal pointing at the
-      // light so nothing is rejected; the BSDF (or phase function) decides what the light does.
-      float3 cullNormal = normal;
-      if(isVolumeSample || lightsFromBothSides)
-      {
-        cullNormal = (light.type == LightType::eLightTypeDirectional) ? -light.direction : normalize(light.position - pos);
-      }
-      LightContrib contrib = singleLightContribution(light, pos, cullNormal, float2(rand(seed), rand(seed)));
+      // is given (see lightCullNormal for the points lit from both sides).
+      const float3 cullNormal = lightCullNormal(light, pos, normal, isVolumeSample || lightsFromBothSides);
+      LightContrib contrib    = singleLightContribution(light, pos, cullNormal, float2(rand(seed), rand(seed)));
       contrib.intensity *= evalIesFactor(pushConst.gltfScene, light, pos);  // EXT_lights_ies
 
       directLight.direction = -contrib.incidentVector;
@@ -899,7 +929,7 @@ float computeSkySunHitMisWeight(float lastSamplePdf)
 // It returns true if the shadow catcher path should continue, false otherwise
 bool handleShadowCatcher(IRaytracer      raytracer,
                          HitState        hit,
-                         PbrMaterial     pbrMat,
+                         bsdf::Material  mat,
                          inout RayDesc   ray,
                          inout float3    radiance,
                          inout float3    throughput,
@@ -910,7 +940,7 @@ bool handleShadowCatcher(IRaytracer      raytracer,
                          SceneFrameInfo* frameInfo)
 {
   DirectLight directLight;
-  sampleLights(hit.pos, pbrMat.N, ray.Direction, seed, directLight);
+  sampleLights(hit.pos, mat.core.frame.N, ray.Direction, seed, directLight);
 
   float3 shadowFactor = float3(1, 1, 1);
   if(dot(directLight.direction, hit.nrm) > 0.0f && directLight.pdf != 0.0f)
@@ -937,21 +967,20 @@ bool handleShadowCatcher(IRaytracer      raytracer,
   radiance += envColor * shadowFactor;
   radiance -= envColor * (1.0f - shadowFactor) * frameInfo->shadowCatcherDarkenAmount;
 
-  BsdfSampleData sampleData;
-  sampleData.k1 = -ray.Direction;
-  sampleData.xi = float3(rand(seed), rand(seed), rand(seed));
-  bsdfSampleSimple(sampleData, pbrMat);
+  // The ground is a plain metallic-roughness surface: single scattering, no tables
+  const bsdf::View         view = bsdf::makeView(mat, -ray.Direction, bsdf::noAlbedos());
+  const bsdf::SampleResult s    = bsdf::sample(mat, view, float3(rand(seed), rand(seed), rand(seed)), bsdf::NoAlbedoTable());
 
-  if(sampleData.event_type == BSDF_EVENT_ABSORB)
+  if(s.event == bsdf::kEventNone)
   {
     return false;
   }
 
-  float3 offsetDir = dot(sampleData.k2, hit.geonrm) > 0 ? hit.geonrm : -hit.geonrm;
+  float3 offsetDir = dot(s.L, hit.geonrm) > 0 ? hit.geonrm : -hit.geonrm;
   ray.Origin       = safeOffsetRay(hit.pos, offsetDir, hit.offsetDistance);
-  ray.Direction    = sampleData.k2;
-  throughput *= sampleData.bsdf_over_pdf;
-  lastSamplePdf = sampleData.pdf;
+  ray.Direction    = s.L;
+  throughput *= s.weight;
+  lastSamplePdf = s.pdf;
 
   return true;
 }
@@ -1071,9 +1100,9 @@ bool handleVolumeScatter(VolumeMedium medium, float hitDistance, inout RayDesc r
       ray.Origin        = ray.Origin + ray.Direction * scatterDist;
       float3 wi         = ray.Direction;
       float  anisotropy = float(medium.scatterAnisotropy);
-      ray.Direction     = sampleHenyeyGreenstein(float2(rand(seed), rand(seed)), anisotropy, wi);
+      ray.Direction     = bsdf::sampleHenyeyGreenstein(float2(rand(seed), rand(seed)), anisotropy, wi);
 
-      lastSamplePdf = henyeyGreensteinPdf(dot(wi, ray.Direction), anisotropy);
+      lastSamplePdf = bsdf::henyeyGreensteinPdf(dot(wi, ray.Direction), anisotropy);
 
       return true;  // scatter event
     }
@@ -1111,7 +1140,7 @@ float3 volumeScatterNEE(IRaytracer raytracer, VolumeMedium medium, float3 scatte
     return float3(0.0F);
 
   float cosTheta = dot(wiBeforeScatter, directLight.direction);
-  float phasePdf = henyeyGreensteinPdf(cosTheta, float(medium.scatterAnisotropy));
+  float phasePdf = bsdf::henyeyGreensteinPdf(cosTheta, float(medium.scatterAnisotropy));
 
   float misWeight = (directLight.pdf == DIRAC) ? 1.0F : directLight.pdf / (directLight.pdf + phasePdf);
 
@@ -1143,9 +1172,9 @@ float3 dlssEnforceMinAlbedo(float3 albedo, float3 specularAlbedo)
   return albedo;
 }
 
-bool dlssIsClearGlass(PbrMaterial pbrMat)
+bool dlssIsClearGlass(bsdf::Material mat)
 {
-  return (pbrMat.transmission > 0.9f) && (pbrMat.roughness.x < 0.05f) && (pbrMat.opacity >= 0.99f);
+  return (mat.transmission > 0.9f) && (mat.core.alpha.x < 0.05f) && (mat.core.opacity >= 0.99f);
 }
 
 // Clear-glass test from the material factors alone, without sampling a texture: 1 = clear glass,
@@ -1257,7 +1286,7 @@ struct DlssGlassPsr
   float3 posDelta   = float3(0.0f);  // Its instance motion: previous-frame position minus current position
 };
 
-DlssGlassPsr dlssTraceClearGlass(PbrMaterial glassMat, HitState glassHit, float3 dir, bool isInside)
+DlssGlassPsr dlssTraceClearGlass(bsdf::Material glassMat, HitState glassHit, float3 dir, bool isInside)
 {
   GltfShadeMaterial*   materials       = pushConst.gltfScene->materials;
   GltfRenderNode*      renderNodes     = pushConst.gltfScene->renderNodes;
@@ -1266,19 +1295,19 @@ DlssGlassPsr dlssTraceClearGlass(PbrMaterial glassMat, HitState glassHit, float3
 
   DlssGlassPsr result = {false, float3(0.5f), float3(0.0f), 0.0f, 0.0f, float3(0.0f)};
 
-  PbrMaterial mat          = glassMat;
-  float3      origin       = glassHit.pos;
-  float3      originNormal = glassHit.geonrm;          // The geometric normal at `origin`...
-  float       originOffset = glassHit.offsetDistance;  // ...and the step off it (safeOffsetRay)
-  int         glassCount   = 1;                        // Glass surfaces crossed, the primary hit included
+  bsdf::Material mat          = glassMat;
+  float3         origin       = glassHit.pos;
+  float3         originNormal = glassHit.geonrm;          // The geometric normal at `origin`...
+  float          originOffset = glassHit.offsetDistance;  // ...and the step off it (safeOffsetRay)
+  int            glassCount   = 1;                        // Glass surfaces crossed, the primary hit included
   for(int layer = 0; layer < DLSS_MAX_GLASS_LAYERS; layer++)
   {
-    // Smooth thin-walled transmission does not bend the ray (see bsdfSample); a volume refracts,
+    // Smooth thin-walled transmission does not bend the ray (see the transmission group of bsdf::sampleGroup); a volume refracts,
     // or reflects on total internal reflection.
     if(mat.thickness > 0.0f)
     {
-      const float3 N       = dot(mat.N, dir) < 0.0f ? mat.N : -mat.N;
-      const float3 refrDir = refract(dir, N, mat.ior1 / mat.ior2);
+      const float3 N       = dot(mat.core.frame.N, dir) < 0.0f ? mat.core.frame.N : -mat.core.frame.N;
+      const float3 refrDir = refract(dir, N, mat.eta.x / mat.eta.y);
       if(dot(refrDir, refrDir) > 0.0f)
       {
         dir      = refrDir;
@@ -1316,9 +1345,9 @@ DlssGlassPsr dlssTraceClearGlass(PbrMaterial glassMat, HitState glassHit, float3
     }
 
     result.valid     = true;
-    result.albedo    = mat.baseColor.xyz;
-    result.normal    = mat.N;
-    result.roughness = mat.roughness.x;
+    result.albedo    = mat.core.baseColor.xyz;
+    result.normal    = mat.core.frame.N;
+    result.roughness = mat.core.alpha.x;
     if(pushConst.prevRenderNodeObjectToWorld != nullptr)
     {
       float3 objPos   = mul(float4(hit.pos, 1.0), node.worldToObject).xyz;
@@ -1393,10 +1422,10 @@ uint traceSelectionRay(IRaytracer raytracer, float2 samplePos, float2 imageSize)
 // Step results for the path tracing
 enum PathStepResult
 {
-  eOutOfVolume,     // Continue tracing after volume processing
-  eVolumeContinue,  // Continue tracing the ray through the volume
-  eEarlyContinue,   // Early continue tracing the ray (infinite plane)
-  eBreak,           // Break the path tracing
+  eSurfaceHit,      // The ray reached a surface and it was shaded: the next ray and the shadow ray are ready
+  eVolumeContinue,  // The ray scattered inside a medium before the surface: trace the new ray, no surface bounce counted
+  eEarlyContinue,   // The ray passed the shadow-catcher plane: trace the next ray, no shadow ray
+  eBreak,           // The path ends here
 }
 
 
@@ -1482,6 +1511,8 @@ bool ptIsInside(PathTracerState pt)
 // Handles the in-volume segment before normal surface shading:
 // - Always applies segment transmittance when GLTF_USE_VOLUME is enabled.
 // - Handles scatter-only follow-up (cone advance, NEE, RR) when a real scatter happens.
+// Returns eSurfaceHit when the ray reaches the surface (not in a medium, or no scatter event), eVolumeContinue after a
+// scatter, and eBreak when Russian roulette ends a scattering path.
 PathStepResult processVolumeSegment(IRaytracer raytracer, float hitDistance, inout RayDesc ray, inout PathTracerState pt, inout uint seed)
 {
 #if GLTF_USE_VOLUME
@@ -1516,7 +1547,7 @@ PathStepResult processVolumeSegment(IRaytracer raytracer, float hitDistance, ino
   }
 #endif  // GLTF_USE_VOLUME
 
-  return PathStepResult.eOutOfVolume;
+  return PathStepResult.eSurfaceHit;
 }
 
 

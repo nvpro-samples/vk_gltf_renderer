@@ -62,6 +62,28 @@ public:
 
   void resetHdr() { m_lastHdrDomeView = {}; }
 
+  // What the status bar reports about the rasterizer (see ui_status_bar.hpp).
+  enum class DlssState
+  {
+    eOff,          // DLSS-SR is off, or the build has no DLSS
+    eStarting,     // On, but NGX is still starting: the frame renders without it
+    eRunning,      // DLSS-SR evaluates this frame
+    eUnsupported,  // On, but this GPU or driver cannot run it
+  };
+  struct Status
+  {
+    float       rasterMs         = 0.0F;  // GPU time of the whole raster frame; 0 while the profiler has none
+    uint32_t    draws            = 0;  // Visible render nodes, one draw each (the wireframe overlay draws them again)
+    uint64_t    triangles        = 0;  // Triangles those draws submit
+    DlssState   dlss             = DlssState::eOff;
+    const char* dlssMode         = nullptr;  // DLSS-SR quality while DLSS-SR is on, else null
+    bool        transmissionPass = false;    // Opaque pass, capture, then blend pass, for KHR_materials_transmission
+    bool        wireframe        = false;    // The wireframe overlay is drawn
+    VkExtent2D  renderSize       = {};  // What the rasterizer renders (below the output size when DLSS-SR upscales)
+    VkExtent2D  outputSize       = {};  // The viewport image
+  };
+  Status getStatus(const Resources& resources) const;
+
 private:
   void renderNodes(VkCommandBuffer cmd, Resources& resources, const std::vector<uint32_t>& nodeIDs);
   void recordRasterScene(Resources& resources, VkExtent2D renderExtent);
@@ -144,6 +166,7 @@ private:
   // Windows > Reset All to Default write setting storage directly (see settings_registry.hpp) and
   // can flip DLSS-SR between its inner and the outer extent under a live recording.
   VkExtent2D m_recordedSceneExtent{};
+  VkExtent2D m_renderSize{};  // Extent the last frame rendered at (the DLSS-SR input when it is on)
 
   // ---- DLSS-SR (DLAA / Quality / Balanced / Performance / Ultra) ----
 #if defined(USE_DLSS)

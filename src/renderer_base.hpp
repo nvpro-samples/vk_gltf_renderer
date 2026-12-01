@@ -25,7 +25,10 @@
 //
 
 #pragma once
+#include <string>
+
 #include <nvapp/application.hpp>
+#include <nvutils/profiler.hpp>
 #include <nvvk/profiler_vk.hpp>
 
 #include "resources.hpp"
@@ -37,6 +40,8 @@ public:
   virtual ~BaseRenderer() = default;
 
   virtual void onAttach(Resources& resources, nvvk::ProfilerGpuTimer* profiler) { m_profiler = profiler; }
+  // The timeline the GPU timer reports to: where the renderer reads its own pass times back
+  virtual void setProfilerTimeline(nvutils::ProfilerTimeline* timeline) { m_profilerTimeline = timeline; }
   virtual void onDetach(Resources& resources) {};
   virtual void onResize(VkCommandBuffer cmd, const VkExtent2D& size, Resources& resources) {};
   virtual void onRender(VkCommandBuffer cmd, Resources& resources) {};
@@ -61,5 +66,16 @@ public:
   virtual void freeRecordCommandBuffer(Resources& resources) {};
 
 protected:
-  nvvk::ProfilerGpuTimer* m_profiler{nullptr};
+  // Average GPU time of a profiler section, in milliseconds; 0 while the profiler has none for it
+  float averageGpuMs(const char* section) const
+  {
+    nvutils::ProfilerTimeline::TimerInfo info;
+    std::string                          apiName;
+    if(m_profilerTimeline && m_profilerTimeline->getFrameTimerInfo(section, info, apiName) && info.numAveraged > 0)
+      return static_cast<float>(info.gpu.average / 1000.0);
+    return 0.0F;
+  }
+
+  nvvk::ProfilerGpuTimer*    m_profiler{nullptr};
+  nvutils::ProfilerTimeline* m_profilerTimeline{nullptr};
 };

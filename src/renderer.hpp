@@ -239,11 +239,11 @@ public:
     m_envCommitOwed     = true;
   }
 
-  /// Set the firefly clamp from the current environment, and record which environment that was.
+  /// Refresh the value the Firefly Clamp's Auto uses from the current environment, and record which environment that was.
   ///
   /// Every site that wants to recalibrate goes through here, so the "what was it calibrated for"
   /// bookkeeping cannot drift from the value itself -- switching sky -> HDR -> sky has to
-  /// recalibrate, and it only does if each hop updates both.
+  /// recalibrate, and it only does if each hop updates both. Off and User clamps are not touched.
   void calibrateFireflyClamp();
 
   /// Illuminance of the sun *above* the atmosphere, in the units the renderer works in.
@@ -415,8 +415,8 @@ private:
 
   bool dlssGuideRequired() const;  // True when the path tracer currently needs DLSS/OptiX/OIDN guide-buffer capture code.
   float sceneLightPeak() const;    // Brightest emitter radiance + largest directional illuminance, from SceneVk (O(1))
-  void  followSceneLightPeak();    // Per frame, two float compares: moves the clamp when the light term changed
-  float defaultFireflyClamp() const;  // Scene-appropriate firefly clamp: HDR luminance integral, else a fixed baseline.
+  void  followSceneLightPeak();    // Per frame, two float compares: refreshes Auto on a light or HDR intensity change
+  float defaultFireflyClamp() const;  // The value Auto uses: HDR integral x intensity + lights, else a fixed baseline.
   void  updateGizmoAttachment();
   bool  updateTextures();
   // Write a contiguous range of scene texture / sampler descriptors (eTextures / eSamplers). updateTextures()
@@ -637,6 +637,8 @@ private:
   // The scene's light term (emitters + directional lights) inside the clamp as last set or followed, so an edit
   // that moves it moves the clamp by the same amount and keeps what the user set on top.
   float m_fireflyClampScenePeak{0.0f};
+  // The HDR intensity inside the Auto value as last set or followed: the samples carry it, so a change moves Auto.
+  float m_fireflyClampEnvIntensity{1.0f};
   bool  m_envBakeDirty{true};  // Baked environment needs rebuilding before the next frame
   // Set when a Time of Day value arrives from outside the UI -- the command line, a benchmark
   // sequence or MCP. It decides a precedence question the ini restore would otherwise settle

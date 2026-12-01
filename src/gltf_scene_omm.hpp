@@ -89,6 +89,10 @@ public:
   // against such a BLAS must opt in (see USE_OMM in gltf_pathtrace.slang).
   bool hasAny() const;
 
+  // Device address of the per-renderPrimID shaderio::OmmPrimitive array (0 when there is no micromap).
+  // Read by the Opacity Micromap debug view only.
+  VkDeviceAddress primitiveInfoAddress() const { return m_bPrimInfo.address; }
+
 private:
   // A single built opacity micromap (one per root micromaps[] entry).
   struct Micromap
@@ -98,6 +102,7 @@ private:
     nvvk::Buffer               data;       // Packed opacity bits (build input)
     nvvk::Buffer               triangles;  // VkMicromapTriangleKHR records (build input)
     nvvk::Buffer               scratch;    // Build scratch
+    uint32_t                   triangleStride = 0;  // Byte stride of the triangle records
   };
 
   VkDevice                 m_device           = VK_NULL_HANDLE;
@@ -108,6 +113,7 @@ private:
   std::vector<Micromap>     m_micromaps;     // One per root micromaps[] entry
   std::vector<nvvk::Buffer> m_indexBuffers;  // Per-renderPrimID micromap index buffers (owned)
   std::vector<PrimitiveOmm> m_primitives;    // Per-renderPrimID linkage
+  nvvk::Buffer              m_bPrimInfo;     // Per-renderPrimID shaderio::OmmPrimitive (debug view)
 };
 
 }  // namespace nvvkgltf

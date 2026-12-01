@@ -167,7 +167,7 @@ def render(exe, scene_path, output_path, technique):
     cmd = [str(exe), "--headless", "--size", str(IMAGE_SIZE), str(IMAGE_SIZE),
            "--scenefile", str(scene_path), "--envSystem", "2", "--renderSystem", "0",
            "--ptTechnique", str(technique), "--ptShadowTransmission", "0",
-           "--frames", "0", "--ptMaxSamples", str(SAMPLES), "--output", str(output_path)]
+           "--frames", "0", "--ptMaxSamples", str(SAMPLES), "--ptFireflyClamp", "0", "--output", str(output_path)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0 or not output_path.exists():
         sys.exit(f"render failed ({result.returncode}): {' '.join(cmd)}\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}")

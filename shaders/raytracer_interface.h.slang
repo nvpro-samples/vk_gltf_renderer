@@ -179,9 +179,13 @@ struct RayQueryRaytracer : IRaytracer
         // out of order from zeroing the segment, as in rahitShadow (exact for a single convex crossing).
         float segmentLength = abs(hitT - prevHitT);
         prevHitT            = hitT;
-        totalTransmission *= shadowMediumTransmittance(isInside, extinction, segmentLength);
-        totalTransmission *= getShadowTransmission(renderNode, renderPrim, triangleID, barycentrics, worldToObject,
-                                                   ray.Direction, isInside, extinction, blockCasters);
+        // The segment is travelled in the medium the ray was in before this crossing
+        const bool   wasInside      = isInside;
+        const float3 wasExtinction  = extinction;
+        float        lengthScale    = 1.0F;
+        const float3 crossing       = getShadowTransmission(renderNode, renderPrim, triangleID, barycentrics, worldToObject,
+                                                            ray.Direction, isInside, extinction, lengthScale, blockCasters);
+        totalTransmission *= shadowMediumTransmittance(wasInside, wasExtinction, segmentLength * lengthScale) * crossing;
 
         if(max(max(totalTransmission.r, totalTransmission.g), totalTransmission.b) <= MIN_TRANSMISSION)
         {

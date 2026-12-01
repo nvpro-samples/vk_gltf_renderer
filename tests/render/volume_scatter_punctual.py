@@ -209,7 +209,7 @@ def render(exe, scene_path, output_path, technique):
            # Without it the shadow ray stops at the fog cube's own transmissive boundary: the light
            # then reaches the medium only through a refracting interface, which NEE cannot sample.
            "--ptShadowTransmission", "1",
-           "--frames", "0", "--ptMaxSamples", str(SAMPLES), "--output", str(output_path)]
+           "--frames", "0", "--ptMaxSamples", str(SAMPLES), "--ptFireflyClamp", "0", "--output", str(output_path)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0 or not output_path.exists():
         sys.exit(f"render failed ({result.returncode}): {' '.join(cmd)}\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}")
