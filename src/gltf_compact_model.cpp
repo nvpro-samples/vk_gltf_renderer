@@ -213,6 +213,13 @@ std::set<int> collectUsedBufferViews(const tinygltf::Model& model, const std::se
       usedBufferViews.insert(image.bufferView);
   }
 
+  // glTF 2.1 files[] that the model stores itself (an embedded external asset or alias target).
+  for(size_t i = 0; i < model.files.size(); i++)
+  {
+    if(model.files[i].bufferView >= 0 && model.files[i].bufferView < static_cast<int>(model.bufferViews.size()))
+      usedBufferViews.insert(model.files[i].bufferView);
+  }
+
   collectOpacityMicromapBufferViews(model, usedBufferViews);
 
   return usedBufferViews;
@@ -508,6 +515,13 @@ void updateModelReferences(tinygltf::Model& model, const std::vector<int>& acces
   {
     if(image.bufferView >= 0 && image.bufferView < static_cast<int>(bufferViewRemap.size()))
       image.bufferView = bufferViewRemap[image.bufferView];
+  }
+
+  for(size_t i = 0; i < model.files.size(); i++)
+  {
+    tinygltf::File& file = model.files[i];
+    if(file.bufferView >= 0 && file.bufferView < static_cast<int>(bufferViewRemap.size()))
+      file.bufferView = bufferViewRemap[file.bufferView];
   }
 
   updateOpacityMicromapReferences(model, accessorRemap, bufferViewRemap);

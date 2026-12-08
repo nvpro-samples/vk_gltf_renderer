@@ -792,6 +792,7 @@ void UiInspector::renderNodeProperties(int nodeIdx)
   renderClickedPart(nodeIdx);
 
   ImGui::BeginDisabled(readOnly);
+  renderNodeVisible(nodeIdx);
   if(ImGui::CollapsingHeader("TRANSFORM", ImGuiTreeNodeFlags_DefaultOpen))
     renderTransformSection(nodeIdx);
   ImGui::EndDisabled();
@@ -1123,6 +1124,19 @@ void UiInspector::renderClickedPart(int nodeIdx)
   }
 }
 
+// Core glTF 2.1 node.visible (KHR_node_visibility is promoted into it on load). Not a transform
+// property, so it sits above the Transform group in both the node and the primitive inspector.
+void UiInspector::renderNodeVisible(int nodeIdx)
+{
+  bool visible = tinygltf::utils::getNodeVisibility(m_scene->getModel().nodes[nodeIdx]).visible;
+  if(PE::begin())
+  {
+    if(PE::Checkbox("Visible", &visible, "Hide the node and its children from rendering. Animatable (glTF 2.1 node.visible)."))
+      m_undoStack->executeCommand(std::make_unique<SetNodeVisibleCommand>(*m_scene, nodeIdx, visible));
+    PE::end();
+  }
+}
+
 void UiInspector::renderNodeExtensions(int nodeIdx)
 {
   tinygltf::Node& node = m_scene->editor().getNodeForEdit(nodeIdx);
@@ -1149,7 +1163,7 @@ void UiInspector::renderNodeExtensions(int nodeIdx)
         std::make_unique<SetNodeExtensionCommand>(*m_scene, nodeIdx, extName, oldValue, tinygltf::Value{}, description));
   };
 
-  // The node extensions we expose here (KHR_node_visibility/selectability/hoverability, NV_node_shadow_casting) share the
+  // The node extensions we expose here (KHR_node_selectability/hoverability, NV_node_shadow_casting) share the
   // same shape: a struct with a single bool flag, a get/set utility pair, and identical UI (checkbox +
   // inline Remove when present, Add when absent). This aggregate is the *data* -- one entry per row.
   struct NodeExtRow
@@ -1199,19 +1213,6 @@ void UiInspector::renderNodeExtensions(int nodeIdx)
   ImGui::TextDisabled("glTF node extensions. Toggling adds the extension to the node if absent; use Remove to strip it.");
   if(PE::begin())
   {
-    renderNodeExtRow(
-        {
-            .extName    = KHR_NODE_VISIBILITY_EXTENSION_NAME,
-            .label      = "Visible (KHR_node_visibility)",
-            .toggleTip  = "Hide the node and its children from rendering.",
-            .addTip     = "Add KHR_node_visibility so the node can be hidden.",
-            .idTag      = "vis",
-            .onDesc     = "Show node",
-            .offDesc    = "Hide node",
-            .addDesc    = "Add node visibility",
-            .removeDesc = "Remove node visibility",
-        },
-        &tinygltf::utils::getNodeVisibility, &tinygltf::utils::setNodeVisibility, &KHR_node_visibility::visible);
 
     renderNodeExtRow(
         {
@@ -1281,6 +1282,7 @@ void UiInspector::renderPrimitiveProperties(int nodeIdx, int primIdx, int meshId
       renderOpenReferenceButton(nodeIdx);
 
       ImGui::BeginDisabled(readOnly);
+      renderNodeVisible(nodeIdx);
       if(ImGui::TreeNodeEx("Transform##prim_transform", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth))
       {
         renderTransformSection(nodeIdx);
@@ -2346,6 +2348,19 @@ void UiInspector::renderMaterialSection(int matIdx)
       material.emissiveFactor[2] = emissive.z;
       modif                      = true;
     }
+    // Core glTF 2.1 property (it replaces KHR_materials_emissive_strength), so it sits with the
+    // other core emissive fields, not under Material Extensions.
+    {
+      float strength = static_cast<float>(material.emissiveStrength);
+      if(PE::DragFloat("Emissive Strength", &strength, logarithmicStep(strength), 0.0f, FLT_MAX, "%.3f", 0,
+                       "Unitless multiplier on emissiveFactor * emissiveTexture.\n"
+                       "Allows HDR emission beyond the core [0,1] range.\n"
+                       "Affects reflections, bloom, and tonemapping."))
+      {
+        material.emissiveStrength = strength;
+        modif                     = true;
+      }
+    }
     modif |= renderTextureEditRow("Emissive", material.emissiveTexture, true);
     modif |= renderTextureEditRow("Normal", material.normalTexture);
     modif |= renderTextureEditRow("Occlusion", material.occlusionTexture);
@@ -2598,7 +2613,6 @@ void UiInspector::renderMaterialOperations(int matIdx, int nodeContext)
     const int          newIdx = static_cast<int>(m_scene->getModel().materials.size());
     tinygltf::Material mat    = m_scene->getModel().materials[matIdx];
     mat.name += "_copy";
-    mat.uid.clear();  // copies don't keep the glTF 2.1 uid, which is unique per file
     if(m_undoStack)
       m_undoStack->executeCommand(std::make_unique<MaterialLifecycleCommand>(*m_scene, newIdx, mat, true, "Duplicate material"));
     else
@@ -2639,7 +2653,6 @@ bool UiInspector::renderMaterialExtensions(tinygltf::Material& material, int mat
   anyChange |= materialClearcoat(material);
   anyChange |= materialDiffuseTransmission(material);
   anyChange |= materialDispersion(material);
-  anyChange |= materialEmissiveStrength(material);
   anyChange |= materialIor(material);
   anyChange |= materialIridescence(material);
   anyChange |= materialSheen(material);
@@ -2866,29 +2879,6 @@ bool UiInspector::materialDispersion(tinygltf::Material& material)
         return modif;
       },
       [&material]() { tinygltf::utils::setDispersion(material, {}); });
-}
-
-bool UiInspector::materialEmissiveStrength(tinygltf::Material& material)
-{
-  return renderMaterialExtensionSection(
-      material, "Emissive Strength", KHR_MATERIALS_EMISSIVE_STRENGTH_EXTENSION_NAME,
-      [&material]() {
-        KHR_materials_emissive_strength strength = tinygltf::utils::getEmissiveStrength(material);
-        bool                            modif    = false;
-        if(PE::begin())
-        {
-          modif |= PE::DragFloat("Emissive Strength", &strength.emissiveStrength,
-                                 logarithmicStep(strength.emissiveStrength), 0.0f, FLT_MAX, "%.3f", 0,
-                                 "Unitless multiplier on emissiveFactor * emissiveTexture.\n"
-                                 "Allows HDR emission beyond the core [0,1] range.\n"
-                                 "Affects reflections, bloom, and tonemapping.");
-          PE::end();
-        }
-        if(modif)
-          tinygltf::utils::setEmissiveStrength(material, strength);
-        return modif;
-      },
-      [&material]() { tinygltf::utils::setEmissiveStrength(material, {}); });
 }
 
 bool UiInspector::materialIor(tinygltf::Material& material)

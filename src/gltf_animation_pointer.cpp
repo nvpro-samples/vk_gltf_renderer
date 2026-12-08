@@ -87,10 +87,12 @@ AnimationPointerSystem::CachedPathInfo& AnimationPointerSystem::getOrCreateCache
     CachedPathInfo& cached = it->second;
 
     // Parse the json_pointer once (this allocates reference_tokens internally)
-    cached.ptr = nlohmann::json::json_pointer(jsonPointerPath);
+    // (KHR_node_visibility's pointer is the core node.visible now.)
+    const std::string canonical = tinygltf::utils::canonicalPointerPath(jsonPointerPath);
+    cached.ptr                  = nlohmann::json::json_pointer(canonical);
 
     // Parse resource type and index for dirty tracking
-    parseResourceInfo(jsonPointerPath, cached);
+    parseResourceInfo(canonical, cached);
   }
   return it->second;
 }
@@ -141,7 +143,7 @@ bool AnimationPointerSystem::applyValue(const std::string& jsonPointerPath, floa
     CachedPathInfo& cached = getOrCreateCachedPath(jsonPointerPath);
 
     // Special handling: Some properties are boolean in glTF spec but animated as floats
-    // Convert float to boolean for known boolean properties (e.g., KHR_node_visibility/visible)
+    // Convert float to boolean for known boolean properties (e.g., node visible)
     if(tinygltf::utils::isBoolAnimationPointerPath(jsonPointerPath))
     {
       m_jsonModel[cached.ptr] = (value != 0.0f);
@@ -368,7 +370,10 @@ void AnimationPointerSystem::syncNode(int nodeIndex)
     const nlohmann::json&        nodeJson = m_jsonModel.at(ptr);
     tinygltf::Node&              node     = m_model.nodes[nodeIndex];
 
-    // Manually merge extensions (like KHR_node_visibility)
+    if(nodeJson.contains("visible") && nodeJson["visible"].is_boolean())
+      node.visible = nodeJson["visible"].get<bool>();
+
+    // Manually merge extensions
     if(nodeJson.contains("extensions") && nodeJson["extensions"].is_object())
     {
       for(auto& [extName, extValue] : nodeJson["extensions"].items())
@@ -544,6 +549,10 @@ void AnimationPointerSystem::mergeJsonIntoMaterial(const nlohmann::json& json, t
         mat.emissiveFactor[i] = arr[i].get<double>();
     }
   }
+
+  // Core glTF 2.1 property (it replaces KHR_materials_emissive_strength; promoted on load).
+  if(json.contains("emissiveStrength") && json["emissiveStrength"].is_number())
+    mat.emissiveStrength = json["emissiveStrength"].get<double>();
 
   if(json.contains("emissiveTexture"))
     mergeExtensions(json["emissiveTexture"], mat.emissiveTexture);

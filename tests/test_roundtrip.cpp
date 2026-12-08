@@ -22,7 +22,9 @@
 #include "gltf_scene_validator.hpp"
 #include "common/test_utils.hpp"
 #include "nvutils/file_operations.hpp"
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 
 using namespace gltf_test;
 
@@ -180,6 +182,60 @@ TEST_F(RoundTripTest, EmbeddedImages)
   }
   for(const auto& entry : std::filesystem::directory_iterator(tempDir))
     EXPECT_NE(entry.path().extension(), ".png") << "image written to " << entry.path().string();
+}
+
+// A .glb keeps its data in the BIN chunk: no buffer uri, images in bufferViews (the validator's
+// URI_GLB), even when the scene came from a .gltf with a .bin and external image files.
+TEST_F(RoundTripTest, GlbHasNoUris)
+{
+  const std::filesystem::path assetsPath = TestResources::getSampleAssetsPath();
+  if(assetsPath.empty())
+  {
+    GTEST_SKIP() << "glTF-Sample-Assets not found at: " << GLTF_SAMPLE_ASSETS_PATH;
+  }
+
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(assetsPath / "Models/BoxTextured/glTF/BoxTextured.gltf"));
+  ASSERT_FALSE(scene.getModel().images.empty());
+  const std::filesystem::path sourceDir = assetsPath / "Models/BoxTextured/glTF";
+  std::vector<std::string>    sourceUris;
+  for(const tinygltf::Image& image : scene.getModel().images)
+    sourceUris.push_back(image.uri);
+  const std::string liveUri = scene.getModel().images[0].uri;
+  ASSERT_FALSE(liveUri.empty());  // an external file, the case that used to leak into the GLB
+
+  const std::filesystem::path glb = tempDir / "boxtextured.glb";
+  ASSERT_TRUE(scene.save(glb));
+
+  tinygltf::TinyGLTF loader;
+  tinygltf::Model    saved;
+  std::string        err, warn;
+  ASSERT_TRUE(loader.LoadBinaryFromFile(&saved, &err, &warn, nvutils::utf8FromPath(glb))) << err;
+  ASSERT_FALSE(saved.buffers.empty());
+  EXPECT_TRUE(saved.buffers[0].uri.empty());
+  ASSERT_EQ(saved.images.size(), scene.getModel().images.size());
+  for(size_t i = 0; i < saved.images.size(); i++)
+  {
+    EXPECT_TRUE(saved.images[i].uri.empty()) << "image " << i;
+    ASSERT_GE(saved.images[i].bufferView, 0) << "image " << i;
+    EXPECT_FALSE(saved.images[i].mimeType.empty()) << "image " << i;
+    // The very bytes of the source image file, not just any image.
+    ASSERT_LT(i, sourceUris.size());
+    std::ifstream               file(sourceDir / tinygltf::utils::decodePathFromUri(sourceUris[i]), std::ios::binary);
+    const std::vector<char>     fileBytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const tinygltf::BufferView& view = saved.bufferViews[saved.images[i].bufferView];
+    ASSERT_FALSE(fileBytes.empty()) << "image " << i;
+    ASSERT_EQ(view.byteLength, fileBytes.size()) << "image " << i;
+    EXPECT_EQ(std::memcmp(saved.buffers[view.buffer].data.data() + view.byteOffset, fileBytes.data(), fileBytes.size()), 0)
+        << "image " << i << ": bytes differ";
+  }
+
+  // The live scene is untouched by the save.
+  EXPECT_EQ(scene.getModel().images[0].uri, liveUri);
+
+  nvvkgltf::Scene reloaded;
+  ASSERT_TRUE(reloaded.load(glb));
+  EXPECT_EQ(reloaded.getModel().images.size(), saved.images.size());
 }
 
 TEST_F(RoundTripTest, ValidationDetectsInvalidNode)

@@ -33,6 +33,7 @@
 //
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -80,7 +81,57 @@ std::string bufferFileKey(const tinygltf::Buffer& buffer, const std::filesystem:
 
 bool isPlaceable(const tinygltf::File& file)
 {
-  return (file.mimeType == "model/gltf-binary" || file.mimeType == "model/gltf+json") && !file.uri.empty();
+  return (file.mimeType == "model/gltf-binary" || file.mimeType == "model/gltf+json")
+         && (!file.uri.empty() || file.bufferView >= 0);
+}
+
+// A file that the referencing file stores itself: in a bufferView, or as a data: URI.
+bool isEmbedded(const tinygltf::File& file)
+{
+  return file.bufferView >= 0 || file.uri.rfind("data:", 0) == 0;
+}
+
+// The bytes of a file stored in `owner`; empty if they can't be read.
+std::vector<unsigned char> embeddedBytes(const tinygltf::Model& owner, const tinygltf::File& file)
+{
+  std::vector<unsigned char> bytes;
+  if(file.bufferView >= 0)
+  {
+    if(file.bufferView >= static_cast<int>(owner.bufferViews.size()))
+      return bytes;
+    const tinygltf::BufferView& view = owner.bufferViews[file.bufferView];
+    if(view.buffer < 0 || view.buffer >= static_cast<int>(owner.buffers.size()))
+      return bytes;
+    const std::vector<unsigned char>& data = owner.buffers[view.buffer].data;
+    if(view.byteOffset <= data.size() && view.byteLength <= data.size() - view.byteOffset)
+      bytes.assign(data.begin() + view.byteOffset, data.begin() + view.byteOffset + view.byteLength);
+  }
+  else if(file.uri.rfind("data:", 0) == 0)
+  {
+    // tinygltf's decoder does not know the glTF media types; their payload is plain base64.
+    std::string uri = file.uri;
+    for(const char* glTFType : {"data:model/gltf+json;base64,", "data:model/gltf-binary;base64,"})
+      if(uri.rfind(glTFType, 0) == 0)
+        uri = "data:application/octet-stream;base64," + uri.substr(std::strlen(glTFType));
+    std::string mimeType;
+    if(!tinygltf::DecodeDataURI(&bytes, mimeType, uri, 0, false))
+      bytes.clear();
+  }
+  return bytes;
+}
+
+// Where files[index] of the file `ownerPath` lives: its `uri` resolved from the owner's folder. A file
+// the owner stores itself has no location, so it gets a name next to the owner that no file has: its
+// relative URIs then resolve from the owner's folder, as the spec says, and it is a file of its own.
+std::filesystem::path fileLocation(const tinygltf::Model& ownerJson, const std::filesystem::path& ownerPath, int index)
+{
+  const tinygltf::File&       file = ownerJson.files[index];
+  const std::filesystem::path dir  = ownerPath.parent_path();
+  if(!isEmbedded(file))
+    return (dir / nvutils::pathFromUtf8(tinygltf::utils::decodePathFromUri(file.uri))).lexically_normal();
+  return dir
+         / nvutils::pathFromUtf8(fmt::format("{}#file{}{}", nvutils::utf8FromPath(ownerPath.filename()), index,
+                                             file.mimeType == "model/gltf-binary" ? ".glb" : ".gltf"));
 }
 
 // What a `files` entry points at.
@@ -91,23 +142,46 @@ struct FileRef
   std::string           key;        // canonical + alias context: what a file is loaded once per
 };
 
-// Resolve `file`, an entry of `ownerJson`, a file in `ownerDir`. Touches the file system.
-FileRef resolveFile(const tinygltf::Model& ownerJson, const std::filesystem::path& ownerDir, const tinygltf::File& file)
+// A fixed-size identity for the load context `key` (a file and its aliases): two 64-bit hashes of it, so
+// that nesting embedded files does not make each key hold the keys of all its owners.
+std::string contextId(const std::string& key)
+{
+  uint64_t a = 1469598103934665603ull;  // FNV-1a
+  uint64_t b = 0x9E3779B97F4A7C15ull;   // a second, independent mix
+  for(const unsigned char c : key)
+  {
+    a = (a ^ c) * 1099511628211ull;
+    b = (b + c + 0x9E3779B97F4A7C15ull) * 0xBF58476D1CE4E5B9ull;
+    b ^= b >> 29;
+  }
+  return fmt::format("{:016x}{:016x}", a, b);
+}
+
+// Resolve files[fileIndex] of `ownerJson`, the file `ownerPath`. Touches the file system.
+FileRef resolveFile(const tinygltf::Model& ownerJson, const std::filesystem::path& ownerPath, const std::string& ownerKey, int fileIndex)
 {
   FileRef ref;
-  ref.path      = (ownerDir / nvutils::pathFromUtf8(tinygltf::utils::decodePathFromUri(file.uri))).lexically_normal();
+  ref.path      = fileLocation(ownerJson, ownerPath, fileIndex);
   ref.canonical = canonicalKey(ref.path);
   // glTF 2.1 aliases belong to the referencing file: the same file reached with other aliases may
   // load other inner files, so it is another entry.
   ref.key = ref.canonical;
-  for(const tinygltf::FileAlias& alias : file.aliases)
+  // A file the owner stores has no path of its own: it is the owner's, in the context the owner was loaded in.
+  const std::string owner = contextId(ownerKey);
+  if(isEmbedded(ownerJson.files[fileIndex]))
+    ref.key = owner + ">" + ref.key;
+  for(const tinygltf::FileAlias& alias : ownerJson.files[fileIndex].aliases)
   {
-    const bool valid = alias.file >= 0 && alias.file < static_cast<int>(ownerJson.files.size());
-    ref.key +=
-        "|" + alias.alias + "="
-        + (valid ? canonicalKey(ownerDir
-                                / nvutils::pathFromUtf8(tinygltf::utils::decodePathFromUri(ownerJson.files[alias.file].uri))) :
-                   std::string("?"));
+    const bool  valid  = alias.file >= 0 && alias.file < static_cast<int>(ownerJson.files.size());
+    std::string target = "?";
+    if(valid)
+    {
+      target = canonicalKey(fileLocation(ownerJson, ownerPath, alias.file));
+      // An embedded target is named after its owner, whose own aliases decide which bytes it holds.
+      if(isEmbedded(ownerJson.files[alias.file]))
+        target = owner + ">" + target;
+    }
+    ref.key += "|" + alias.alias + "=" + target;
   }
   return ref;
 }
@@ -120,6 +194,10 @@ struct LoadRequest
   std::vector<tinygltf::FileAlias> aliases;
   std::vector<tinygltf::File>      ownerFiles;  // the referencing file's files[], when there are aliases
   std::filesystem::path            ownerDir;
+  std::string                      error;             // set when what the load needs from the owner cannot be read
+  bool                             embedded = false;  // the referencing file stores it: `memory` holds its bytes
+  std::vector<unsigned char>       memory;
+  std::map<int, std::vector<unsigned char>> targetBytes;  // the alias targets it stores, by files index
 };
 
 // A referenced file, read and decoded: all of its loading that needs no scene state.
@@ -137,15 +215,22 @@ struct LoadedFile
 // Read, parse and decode a referenced file, and resolve the files it places. Thread-safe.
 LoadedFile loadFile(const LoadRequest& request)
 {
-  LoadedFile                  out;
+  LoadedFile out;
+  if(!request.error.empty())
+  {
+    out.error = request.error;
+    return out;
+  }
   const std::filesystem::path dir = request.path.parent_path();
   detail::AliasContext        aliasContext;
   aliasContext.aliases      = &request.aliases;
   aliasContext.ownerFiles   = &request.ownerFiles;
   aliasContext.ownerBaseDir = request.ownerDir;
   aliasContext.childBaseDir = dir;
+  aliasContext.targetBytes  = &request.targetBytes;
   std::string warn;
-  out.loaded = detail::loadGltfFile(request.path, out.model, &out.error, &warn, request.aliases.empty() ? nullptr : &aliasContext);
+  out.loaded = detail::loadGltfFile(request.path, out.model, &out.error, &warn, request.aliases.empty() ? nullptr : &aliasContext,
+                                    request.embedded ? &request.memory : nullptr);
   if(!out.loaded)
     return out;
   out.decoded = detail::decompressMeshopt(out.model);
@@ -182,7 +267,7 @@ LoadedFile loadFile(const LoadRequest& request)
     if(fileIndex < 0 || fileIndex >= static_cast<int>(model.files.size()) || listed[fileIndex] || !isPlaceable(model.files[fileIndex]))
       return;
     listed[fileIndex] = 1;
-    out.placed.emplace_back(fileIndex, resolveFile(model, dir, model.files[fileIndex]));
+    out.placed.emplace_back(fileIndex, resolveFile(model, request.path, request.key, fileIndex));
   };
   for(int root : out.roots)
     visit(root);
@@ -206,6 +291,7 @@ public:
     m_sceneFile.path      = scene.m_filename;
     m_sceneFile.dir       = scene.m_filename.parent_path();
     m_sceneFile.canonical = canonicalKey(scene.m_filename);
+    m_sceneFile.key       = m_sceneFile.canonical;
     m_sceneFile.loaded    = true;
   }
 
@@ -348,6 +434,7 @@ private:
     std::filesystem::path path;
     std::filesystem::path dir;        // what its own references resolve from
     std::string           canonical;  // file identity, for the cycle check
+    std::string           key;        // what it is loaded once per: canonical + alias context
     tinygltf::Model       model;
     IndexRemapping        offsets;               // zero for the scene's own file
     std::vector<int>      roots;                 // default-scene roots: what is placed
@@ -395,10 +482,9 @@ private:
                                     ownerName, fileIndex, file.mimeType));
       return nullptr;
     }
-    if(file.uri.empty())
+    if(file.uri.empty() && file.bufferView < 0)
     {
-      warnOnce(fileKey, fmt::format("'{}': file {} has no 'uri'; embedded (bufferView/data:) external assets are not yet supported",
-                                    ownerName, fileIndex));
+      warnOnce(fileKey, fmt::format("'{}': file {} has neither 'uri' nor 'bufferView'", ownerName, fileIndex));
       return nullptr;
     }
 
@@ -465,6 +551,7 @@ private:
     x.path        = ref.path;
     x.dir         = ref.path.parent_path();
     x.canonical   = ref.canonical;
+    x.key         = ref.key;
 
     const std::string pathUtf8 = nvutils::utf8FromPath(x.path);
     LoadedFile        loaded;
@@ -551,7 +638,7 @@ private:
   {
     const std::pair<ResolvedPaths::iterator, bool> resolved = m_resolvedPaths.try_emplace({&owner, fileIndex});
     if(resolved.second)
-      resolved.first->second = resolveFile(json(owner), owner.dir, json(owner).files[fileIndex]);
+      resolved.first->second = resolveFile(json(owner), owner.path, owner.key, fileIndex);
     return resolved.first->second;
   }
 
@@ -569,7 +656,22 @@ private:
       request.aliases    = file.aliases;
       request.ownerFiles = ownerJson.files;
       request.ownerDir   = ownerDir;
+      for(const tinygltf::FileAlias& alias : file.aliases)
+      {
+        if(alias.file < 0 || alias.file >= static_cast<int>(ownerJson.files.size()) || !isEmbedded(ownerJson.files[alias.file]))
+          continue;
+        std::vector<unsigned char> bytes = embeddedBytes(ownerJson, ownerJson.files[alias.file]);
+        // An alias that names unreadable bytes must not fall back to a file of that name on disk, which
+        // could be an unrelated one: the load fails and says which alias.
+        if(bytes.empty() && request.error.empty())
+          request.error =
+              fmt::format("alias '{}' names files[{}], whose embedded bytes cannot be read", alias.alias, alias.file);
+        request.targetBytes.try_emplace(alias.file, std::move(bytes));
+      }
     }
+    request.embedded = isEmbedded(file);
+    if(request.embedded)
+      request.memory = embeddedBytes(ownerJson, file);
     return request;
   }
 
@@ -606,7 +708,8 @@ private:
       const std::string key = imageFileKey(model.images[i]);
       if(key.empty())
         continue;
-      if(const auto it = m_imageByFile.find(key); it != m_imageByFile.end())
+      const std::unordered_map<std::string, int>::const_iterator it = m_imageByFile.find(key);
+      if(it != m_imageByFile.end())
       {
         shared[i] = it->second;
         m_sharedImages++;
@@ -726,7 +829,6 @@ private:
       if(copied.second)
       {
         tinygltf::Skin copy = x.model.skins[skin];
-        copy.uid.clear();
         if(copy.inverseBindMatrices >= 0)
           copy.inverseBindMatrices += x.offsets.accessors;
         auto mapNode = [&nodeMap](int node) {
@@ -780,7 +882,8 @@ private:
   };
 
   // The static content of `x`, if it can be drawn through an instance set: nullptr if a node in it
-  // is skinned, animated or a light (which the placement keeps), places a file, or has an
+  // is skinned, animated or a light (which the placement keeps), places a file, is hidden
+  // (node.visible, inherited by its children; instance sets don't carry it), or has an
   // extension (which may need a node of its own, e.g. EXT_mesh_gpu_instancing). Computed once per
   // file.
   const StaticTree* staticTree(const PlacedFile& x)
@@ -815,7 +918,8 @@ private:
   {
     const tinygltf::Node& node  = x.model.nodes[n];
     const int             count = static_cast<int>(x.model.nodes.size());
-    if(node.skin >= 0 || x.animatedNode[n] || node.light >= 0 || node.externalAsset >= 0 || !node.extensions.empty() || level > count)
+    if(node.skin >= 0 || x.animatedNode[n] || node.light >= 0 || node.externalAsset >= 0 || !node.extensions.empty()
+       || !node.visible || level > count)
       return false;  // (a level deeper than the node count is a malformed cycle)
     if(node.mesh >= 0 && node.mesh < static_cast<int>(x.model.meshes.size()))
     {
@@ -898,8 +1002,6 @@ private:
 // glTF 2.1: resolve every node.externalAsset of the loaded file by placing the referenced file
 // under it. Placed nodes are tagged read-only and their provenance recorded in m_referencedAssets.
 // Returns true if any referenced file was placed.
-//
-// Limitation: only external file `uri` references are handled (bufferView / data: URIs are skipped).
 //--------------------------------------------------------------------------------------------------
 bool Scene::resolveExternalAssets()
 {

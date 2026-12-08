@@ -18,7 +18,9 @@
  */
 
 #include "gltf_version.hpp"
+#include "tinygltf_utils.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <map>
 #include <vector>
@@ -54,20 +56,19 @@ int64_t semanticIndex(const std::string& name, std::string_view prefix)
 // glTF 2.0 requires TEXCOORD_n / COLOR_n sets to start at 0 without gaps; 2.1 lifts that.
 bool hasNonSequentialSets(const std::map<std::string, int>& attributes, std::string_view prefix)
 {
-  std::vector<int64_t> indices;
+  // Sets 0..k-1 are all present exactly when every index is below the number of sets. One pass, no
+  // allocation: this runs for every primitive of a scene that may have hundreds of thousands.
+  int64_t count    = 0;
+  int64_t maxIndex = -1;
   for(const auto& [name, accessor] : attributes)
   {
     const int64_t index = semanticIndex(name, prefix);
-    if(index >= 0)
-      indices.push_back(index);
+    if(index < 0)
+      continue;
+    count++;
+    maxIndex = std::max(maxIndex, index);
   }
-  // Sets 0..k-1 are all present exactly when every index is below the number of sets.
-  for(size_t i = 0; i < indices.size(); i++)
-  {
-    if(indices[i] >= int64_t(indices.size()))
-      return true;
-  }
-  return false;
+  return maxIndex >= count;
 }
 
 // Component types glTF 2.0 does not define: int32, float64, float16, int64, uint64.
@@ -84,17 +85,6 @@ bool isGltf21ComponentType(int componentType)
     default:
       return false;
   }
-}
-
-template <typename T>
-bool anyUid(const std::vector<T>& objects)
-{
-  for(size_t i = 0; i < objects.size(); i++)
-  {
-    if(!objects[i].uid.empty())
-      return true;
-  }
-  return false;
 }
 
 }  // namespace
@@ -158,6 +148,23 @@ std::string findGltf21Feature(const tinygltf::Model& model)
     return "shapes";
   if(model.asset.thumbnail >= 0)
     return "asset.thumbnail";
+  if(!model.uniqueIds.empty())
+    return "uniqueIds";
+  // PROVISIONAL(Khronos MR 19): core material.emissiveStrength is a 2.1 property (it replaces
+  // KHR_materials_emissive_strength).
+  for(size_t i = 0; i < model.materials.size(); i++)
+  {
+    if(model.materials[i].emissiveStrength != 1.0)
+      return "material.emissiveStrength";
+  }
+  // PROVISIONAL(Khronos MR 19): a WebP image referenced through texture.source is core 2.1. A WebP
+  // behind EXT_texture_webp (its own `source`) stays 2.0, so only the core reference is counted.
+  for(size_t i = 0; i < model.textures.size(); i++)
+  {
+    const int source = model.textures[i].source;
+    if(source >= 0 && source < static_cast<int>(model.images.size()) && model.images[source].mimeType == "image/webp")
+      return "texture.source WebP image";
+  }
   for(size_t i = 0; i < model.nodes.size(); i++)
   {
     const tinygltf::Node& node = model.nodes[i];
@@ -165,12 +172,31 @@ std::string findGltf21Feature(const tinygltf::Model& model)
       return "node.externalAsset";
     if(node.boundingVolume.shape >= 0)
       return "node.boundingVolume";
+    // PROVISIONAL(Khronos MR 19): core node.visible is a 2.1 property (it replaces KHR_node_visibility).
+    if(!node.visible)
+      return "node.visible";
   }
 
-  if(anyUid(model.nodes) || anyUid(model.meshes) || anyUid(model.materials) || anyUid(model.images)
-     || anyUid(model.textures) || anyUid(model.samplers) || anyUid(model.scenes) || anyUid(model.animations)
-     || anyUid(model.skins) || anyUid(model.cameras) || anyUid(model.lights))
-    return "uid";
+  // An animated node.visible or material.emissiveStrength is 2.1 even while every value is the
+  // default: the "visible" path, or a KHR_animation_pointer to /nodes/N/visible or
+  // /materials/N/emissiveStrength (legacy pointers are rewritten to them on load).
+  for(const tinygltf::Animation& animation : model.animations)
+    for(const tinygltf::AnimationChannel& channel : animation.channels)
+    {
+      if(channel.target_path == "visible")
+        return "animation path visible";
+      if(channel.target_path == "pointer")
+      {
+        const auto  ext = channel.target_extensions.find("KHR_animation_pointer");
+        std::string pointer;
+        if(ext != channel.target_extensions.end())
+          tinygltf::utils::getValue(ext->second, "pointer", pointer);
+        if(pointer.starts_with("/nodes/") && pointer.ends_with("/visible"))
+          return "animated node.visible";
+        if(pointer.starts_with("/materials/") && pointer.ends_with("/emissiveStrength"))
+          return "animated material.emissiveStrength";
+      }
+    }
 
   // This also covers int32 vertex attributes. uint32 ones are not a 2.1 feature: 2.0 only says
   // uint32 SHOULD NOT be used outside indices, so such a file is still valid 2.0.
@@ -197,12 +223,17 @@ std::string findGltf21Feature(const tinygltf::Model& model)
 
 std::string gltfVersionForSave(const tinygltf::Model& model)
 {
+  return gltfVersionForSave(model, findGltf21Feature(model));
+}
+
+std::string gltfVersionForSave(const tinygltf::Model& model, const std::string& feature)
+{
   // Loading rejects a minVersion above kMaxSupportedGltfVersion, so honoring it never asks for more
   // than we write. The spec requires minVersion <= version.
   const std::optional<GltfVersion> minVersion = parseGltfVersion(model.asset.minVersion);
   if(minVersion && *minVersion >= GltfVersion{2, 1})
     return "2.1";
-  return findGltf21Feature(model).empty() ? "2.0" : "2.1";
+  return feature.empty() ? "2.0" : "2.1";
 }
 
 }  // namespace nvvkgltf

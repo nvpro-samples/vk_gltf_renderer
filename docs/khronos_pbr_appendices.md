@@ -573,7 +573,7 @@ Each row is a place where the specification leaves room or the code does otherwi
 | Same-index boundary (`VOL-7`) | not treated | delta transmission (`isIndexMatched`) | nothing |
 | Basic radiance, one medium | not stated | transports $L/\eta^2$; nested media not tracked | a medium stack |
 | Diffuse transmission, [4.7](khronos_pbr_implementation.md#47-khr_materials_diffuse_transmission-draft) | BTDF $\mathbf c_{dt}/\pi$ | lights reach from both sides (`lightsFromBothSides`, `lightCullNormal`) | if the extension changes (draft) |
-| Anisotropy, [4.8](khronos_pbr_implementation.md#48-khr_materials_anisotropy) (`AN-4`, todo) | counter-clockwise rotation | rotates by $-\theta$; other lobes isotropic | check against a Khronos asset, fix `evaluateMaterial` |
+| Anisotropy, [4.8](khronos_pbr_implementation.md#48-khr_materials_anisotropy) | visibility clamped to $[0,1]$ | unclamped; other lobes isotropic | nothing |
 | Iridescence, [4.9](khronos_pbr_implementation.md#49-khr_materials_iridescence) (`IRI-8`, `IRI-5`, `IRI-3`, `IRI-6`) | film at $\theta_1$; GLSL informative | film at $N\cdot V$ once per hit (as the Sample Renderer); reflectance clamped to 1; the extension's GLSL | if the angle or range is named |
 | Dispersion, [4.10](khronos_pbr_implementation.md#410-khr_materials_dispersion) (`DSP-3`, `DSP-4`) | three-channel recipe | one wavelength per path; callers call `needsWavelength`, `takeWavelength` (path tracer, `tracePhoton`); without it a caustic is white | an automated caustic render |
 | Retroreflection, [4.11](khronos_pbr_implementation.md#411-khr_materials_retroreflection) | ratified; values only | lobe chosen with the forward $V$; each branch its own technique, density $q\,p$ | nothing in the values |

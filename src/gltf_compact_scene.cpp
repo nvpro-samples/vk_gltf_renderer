@@ -86,8 +86,6 @@ void collectMaterialExtensionTextures(const tinygltf::Material& material, std::s
       usedTextures.insert(idx);
   }
 
-  // KHR_materials_emissive_strength (no textures, just a strength value)
-
   // KHR_materials_iridescence
   if(material.extensions.count("KHR_materials_iridescence"))
   {

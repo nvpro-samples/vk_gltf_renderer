@@ -43,13 +43,17 @@
 
 #include "tinygltf_utils.hpp"
 #include "gltf_animation_pointer.hpp"
-#include "gltf_interactivity_graph.hpp"
-#include "gltf_interactivity_instance.hpp"
 
 class LoadProgress;
 
 
 namespace nvvkgltf {
+
+// Runtime details are only needed by the interactivity implementation/users.
+class InteractivityGraph;
+class InteractivityGraphInstance;
+class InteractivityPointerResolver;
+class InteractivityAnimationResolver;
 
 // When the ratio of dirty elements to total elements exceeds this threshold,
 // a full GPU buffer upload is used instead of individual per-element updates.
@@ -101,6 +105,12 @@ struct InstanceSet
 // (source file + externalAsset/file indices) and the range of merged-in nodes so they can be
 // treated as read-only and, later, re-externalized on save. The instance node itself (the node
 // carrying `externalAsset`) stays editable and is NOT part of subtreeNodes.
+// What a save would change about the file's glTF version, reported instead of writing (see Scene::save).
+struct SaveVersionChange
+{
+  std::string from{}, to{}, feature{};  // asset.version now, the version the content needs, and the feature that needs it
+};
+
 struct ReferencedAsset
 {
   int              instanceNodeIndex  = -1;  // node in m_model carrying externalAsset (editable)
@@ -353,7 +363,14 @@ public:
   // Save .gltf or .glb. For scenes that reference external assets (glTF 2.1), selfContained=false
   // (default) re-externalizes them (small file, keeps references), while selfContained=true bakes
   // the merged content inline and drops all external references (portable, shareable file).
-  [[nodiscard]] bool save(const std::filesystem::path& filename, bool selfContained = false);
+  //
+  // When `askBeforeChangingVersion` is set and the file would be written with a different glTF version
+  // than the scene was loaded with, nothing is written: it is filled in, and save() returns false. The
+  // check runs on the model that would be serialized (after re-externalizing or flattening), before
+  // any file is touched. Callers show a confirmation and save again without it.
+  [[nodiscard]] bool save(const std::filesystem::path& filename,
+                          bool                         selfContained            = false,
+                          SaveVersionChange*           askBeforeChangingVersion = nullptr);
 
   // Called by save() on the model that is actually written, just before extensionsUsed is
   // reconciled. Lets the application add extensions it owns but the scene graph does not hold
@@ -363,6 +380,10 @@ public:
   {
     m_preSaveHook = std::move(hook);
   }
+  // The container version save() writes for a .glb: 0 (the default) keeps the version the scene was loaded
+  // from, or version 3 when the data no longer fits version 2 (4 GiB); 2 or 3 forces it, and a scene
+  // too big for 2 is then not saved.
+  void setSaveGlbVersion(int version) { m_saveGlbVersion = version; }
   // Merge another glTF into this scene. Optional maxTextureCount validates combined texture limit (e.g. GPU descriptor limit).
   [[nodiscard]] int mergeScene(const std::filesystem::path& filename, std::optional<uint32_t> maxTextureCount = std::nullopt);  // Returns wrapper node index, or -1 on failure
   // glTF 2.1: add another glTF as a referenced external asset (read-only, re-externalized on save)
@@ -774,6 +795,9 @@ private:
   friend class SceneEditor;
   friend class ExternalAssetPlacer;
 
+  int m_saveGlbVersion   = 0;  // see setSaveGlbVersion
+  int m_loadedGlbVersion = 0;  // container version of the .glb loaded or last saved as .glb (2 or 3), else 0
+
   // Application-supplied writer run by save() on the serialized model; see setPreSaveHook.
   std::function<void(tinygltf::Model&, const std::filesystem::path& destination)> m_preSaveHook;
 
@@ -789,6 +813,7 @@ private:
   // Private Methods: Scene Parsing
   //--------------------------------------------------------------------------------------------------
 
+  void assignDefaultMaterial();  // Gives primitives without a material the glTF default; call when a model enters the scene
   void parseScene();
   void setSourceFilename(const std::filesystem::path& filename);
   void clearParsedData();
@@ -1039,8 +1064,8 @@ private:
   // Data Members: Material Variants
   //--------------------------------------------------------------------------------------------------
 
-  std::vector<std::string> m_variants;  // KHR_materials_variants
-  int                      m_currentVariant = 0;
+  std::vector<std::string> m_variants;             // KHR_materials_variants
+  int                      m_currentVariant = -1;  // -1: no variant selected, use each primitive's own material
 
   //--------------------------------------------------------------------------------------------------
   // Data Members: KHR_interactivity

@@ -155,7 +155,7 @@ The retroreflection arrows reach only the ggx and diffuse lobes in the code, sin
 | `specular_btdf(α)` | `btdfTerms`, `btdfValue` (`bsdf.h.slang`) | weighted by $k_T$ (4.5) |
 | `diffuse_btdf(color)` | `dtValue` (`bsdf.h.slang`) | none |
 | `iridescent_fresnel`, `rgb_mix` | `iridescentFresnel` (`bsdf_thin_film.h.slang`); `filmOverDielectric`, `filmOverMetal` (`bsdf.h.slang`) | film evaluated at $N\cdot V$ once per hit |
-| anisotropic `D_GGX`, `V_GGX` | `ggxD`, `ggxSmithT`, `ggxG2`, `anisotropicAlpha` (`bsdf_math.h.slang`) | no visibility clamp; rotation sign differs (4.8) |
+| anisotropic `D_GGX`, `V_GGX` | `ggxD`, `ggxSmithT`, `ggxG2`, `anisotropicAlpha` (`bsdf_math.h.slang`) | no visibility clamp (4.8) |
 | `V_retro`, `*_brdf_retro` | `retroreflectedView` (`bsdf_math.h.slang`), `evaluateReflection` | none |
 | index at a wavelength | `dispersedIor` (`bsdf_dispersion.h.slang`) | wavelength sampling per path is ours |
 | `scatter_bsdf`, phase function | scatter block of `evaluateMaterial` (`gltf_material_eval.h.slang`); `henyeyGreenstein` (`bsdf_volume.h.slang`) | a draft extension |
@@ -699,7 +699,7 @@ $$
 
 $D$, $G_1$, $G_2$ and the visible-normal sampler use $(\alpha_x,\alpha_y)=(\alpha_t,\alpha_b)$ ([2.3](#23-the-specular-brdf-d-g-and-the-visibility)).
 
-Where it differs: only the ggx lobe is anisotropic (the coat is isotropic, the btdf uses $\alpha_b$). The frame's tangent is turned to the anisotropy direction, so no lobe needs a special case. The extension's sample code clamps the anisotropic visibility to $[0,1]$; ours is $G_2/(4\,|N\!\cdot\!L|\,|N\!\cdot\!V|)$, unclamped. **[Ours]**: `evaluateMaterial` rotates the direction by the material's `anisotropyRotation` (sin, cos) the other way round than the extension's counter-clockwise rotation: $(c\,x+s\,y,\;c\,y-s\,x)$.
+Where it differs: only the ggx lobe is anisotropic (the coat is isotropic, the btdf uses $\alpha_b$). The frame's tangent is turned to the anisotropy direction, so no lobe needs a special case. The extension's sample code clamps the anisotropic visibility to $[0,1]$; ours is $G_2/(4\,|N\!\cdot\!L|\,|N\!\cdot\!V|)$, unclamped. `evaluateMaterial` rotates the direction by the material's `anisotropyRotation` counter-clockwise, as the extension does: $(c\,x-s\,y,\;s\,x+c\,y)$ with $c=\cos	heta$, $s=\sin	heta$. The Khronos `AnisotropyRotationTest` asset checks it: its meshes slant the tangents 30° clockwise and the material's rotation must undo that.
 
 **In the code.** `evaluateMaterial` (`core.alpha`, `setFrame`); `ggxD`, `ggxSmithT`, `ggxG1`, `ggxG2`, `ggxSampleVndf` take a `float2`; `anisotropicAlpha` (same formula, for tests).
 

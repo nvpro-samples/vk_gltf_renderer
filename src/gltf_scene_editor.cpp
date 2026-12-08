@@ -334,7 +334,6 @@ int SceneEditor::duplicateNode(int originalIndex, bool reparse)
     const tinygltf::Skin& origSkin = m_scene.m_model.skins[dupNode.skin];
     tinygltf::Skin        newSkin  = origSkin;
     newSkin.name                   = origSkin.name.empty() ? "skin_copy" : origSkin.name + "_copy";
-    newSkin.uid.clear();  // copies don't keep the glTF 2.1 uid, which is unique per file
 
     for(int& jointIdx : newSkin.joints)
     {
@@ -440,8 +439,6 @@ int SceneEditor::duplicateNodeRecursive(int originalIndex, int newParentIndex, s
   glm::mat4        originalLocalMatrix = m_scene.m_nodesLocalMatrices[originalIndex];
   glm::mat4        originalWorldMatrix = m_scene.m_nodesWorldMatrices[originalIndex];
 
-  // A copy is a new object: it must not keep the original's glTF 2.1 uid, which is unique per file.
-  newNode.uid.clear();
 
   newNode.children.clear();
 
@@ -1976,7 +1973,6 @@ int SceneEditor::duplicateMeshForNode(int meshIndex, int nodeIndex)
 
   tinygltf::Mesh newMesh = m_scene.m_model.meshes[meshIndex];
   newMesh.name += "_copy";
-  newMesh.uid.clear();  // copies don't keep the glTF 2.1 uid, which is unique per file
 
   int newIndex = static_cast<int>(m_scene.m_model.meshes.size());
   m_scene.m_model.meshes.push_back(newMesh);
@@ -2016,7 +2012,6 @@ int SceneEditor::splitPrimitiveMaterial(int nodeIndex, int primIndex)
 
   tinygltf::Mesh newMesh = m_scene.m_model.meshes[meshIdx];
   newMesh.name += "_copy";
-  newMesh.uid.clear();  // copies don't keep the glTF 2.1 uid, which is unique per file
   int newMeshIdx = static_cast<int>(m_scene.m_model.meshes.size());
   m_scene.m_model.meshes.push_back(newMesh);
   m_scene.m_model.nodes[nodeIndex].mesh = newMeshIdx;
@@ -2031,7 +2026,6 @@ int SceneEditor::splitPrimitiveMaterial(int nodeIndex, int primIndex)
 
   tinygltf::Material newMat = m_scene.m_model.materials[origMatIdx];
   newMat.name += "_copy";
-  newMat.uid.clear();  // copies don't keep the glTF 2.1 uid, which is unique per file
   int newMatIdx = static_cast<int>(m_scene.m_model.materials.size());
   m_scene.m_model.materials.push_back(newMat);
 

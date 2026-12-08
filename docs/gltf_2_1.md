@@ -19,11 +19,11 @@ to the working group. So parts of our implementation rest on draft text that may
 | Load / save 2.1 assets (version policy, merger remapping) | [#2585](https://github.com/KhronosGroup/glTF/issues/2585) | Loads and round-trips the new properties; version policy done (§2). Merger remapping not done. | `src/gltf_version.cpp`, `Scene::load` / `Scene::save` |
 | External assets, unified `files` | [#2586](https://github.com/KhronosGroup/glTF/issues/2586), [#2590](https://github.com/KhronosGroup/glTF/issues/2590) | Mostly done: each file loaded once per scene, static content drawn as instance sets | [external_assets.md](external_assets.md) |
 | Packaging (`files` aliases, embedded assets) | [#2589](https://github.com/KhronosGroup/glTF/issues/2589) | `uri` aliases only | [external_assets.md](external_assets.md) §9 |
-| Promoted extensions (WebP, emissive strength, quantization, node visibility) | [#2592](https://github.com/KhronosGroup/glTF/issues/2592) | Read as extensions only; core properties wait on the spec | — |
+| Promoted extensions (WebP, emissive strength, quantization, node visibility) | [#2592](https://github.com/KhronosGroup/glTF/issues/2592) | Node visibility: core `node.visible` (extension converted on load, `visible` animation path, saved as 2.1). WebP and quantization: a 2.1 save writes `texture.source` + `image.mimeType` and omits `KHR_mesh_quantization` (`demotePromotedExtensions`). Emissive strength: core `material.emissiveStrength` (extension converted on load by `promoteEmissiveStrength`; a non-default value saves as 2.1) | `tinygltf::utils::promoteNodeVisibility`, `findGltf21Feature` |
 | GLB v3 (64-bit lengths, several BIN chunks) | [#2594](https://github.com/KhronosGroup/glTF/issues/2594), [#2611](https://github.com/KhronosGroup/glTF/issues/2611) | tinygltf reads single-chunk v3 (no test file yet); the renderer always writes v2 | `tiny_gltf.h` |
 | New accessor component types, integer attributes | [#2596](https://github.com/KhronosGroup/glTF/issues/2596), [#2606](https://github.com/KhronosGroup/glTF/issues/2606) | Never crash: positions or indices the renderer can't read skip their primitive with a warning; other attributes it can't read are treated as absent; 32-bit integer custom attributes load. | `tinygltf::utils::canReadAccessor`, `primitiveGeometryError` (`src/gltf_scene.cpp`) |
 | Non-sequential `TEXCOORD_n` / `COLOR_n` | [#2595](https://github.com/KhronosGroup/glTF/issues/2595) | Not started | `src/gltf_material_cache.cpp`, `src/gltf_create_tangent.cpp` |
-| `uid` | [#2597](https://github.com/KhronosGroup/glTF/issues/2597) | Passed through: loaded and saved as is, never checked or rewritten (merges keep every uid) while the draft settles what a uid must satisfy. Only a copy made by the editor drops it, so a save doesn't write one twice. Not used for geometry identity: a uid is unique within its file only ([external_assets.md](external_assets.md) §6). | `tests/test_uid.cpp` |
+| `uniqueIds` | [#2717](https://github.com/KhronosGroup/glTF/pull/2717) | Passed through, on purpose: the map (UID to JSON pointer) is parsed by the fork, kept on the model and written back, and counts as a 2.1 feature on save. Nothing else: it is not validated or shown, and the editor does not maintain it. A pointer is an index, so changing the topology of the scene (deleting, adding or reordering nodes, meshes, materials; compacting) can leave a pointer naming a different element or none. Editing a value (a color, a transform) is safe. Revisit once the design settles (Khronos glTF#2597). | `tests/test_gltf_2_1.cpp`, `gltf_2_1_samples/unique_ids` |
 | Multiple scenes deprecation | [#2591](https://github.com/KhronosGroup/glTF/issues/2591) | Done: multi-scene files load and honor `scene`; saves keep every scene, with a warning when saved as 2.1 | `Scene::save`; test `RoundTripTest.MultipleScenes` |
 | Shapes, bounding volumes | [#2588](https://github.com/KhronosGroup/glTF/issues/2588), [#2587](https://github.com/KhronosGroup/glTF/issues/2587) | Preserved on load/save; not used | — |
 | Thumbnails | [#2593](https://github.com/KhronosGroup/glTF/issues/2593) | Preserved on load/save; not shown | — |
@@ -49,8 +49,11 @@ back unchanged after a save. Detailed task lists live in the project's issue tra
   stays readable by 2.0-only clients. The loaded version is not kept: a newer minor version's unknown
   content is gone, and a 2.1 file whose 2.1 content was removed (e.g. by flattening external assets)
   is honestly 2.0. `minVersion` is kept.
-- The 2.1 feature list is `PROVISIONAL`: it follows the current draft and grows as tinygltf learns
-  the remaining properties (the promoted extensions of Khronos MR 19, in particular).
+  There is no 2.0 exporter: promoted extensions become core properties (2.1 syntax) and stay so.
+  When a save would change the version (a 2.0 scene that now uses 2.1 content, edits included),
+  File > Save / Save As asks first (`GltfRenderer::requestSave`: Save as 2.1 or Cancel); scripted
+  saves (`--savefile`) only log a warning.
+- The 2.1 feature list is `PROVISIONAL`: it follows the current draft and grows as the draft does.
 
 ---
 
@@ -60,7 +63,7 @@ We don't wait for the spec to be final. Where the draft is silent, ambiguous, or
 pick the most likely reading, implement it, and **mark it**:
 
 ```cpp
-// glTF 2.1 PROVISIONAL(Khronos MR 19): core node.visible wins over KHR_node_visibility when both are set.
+// glTF 2.1 PROVISIONAL(Khronos MR 19): KHR_node_visibility takes precedence over core node.visible when a node has both.
 ```
 
 - **Format:** `PROVISIONAL(<reference>): <the assumption>`. The reference is the Khronos issue or
@@ -105,7 +108,7 @@ keep the fork until v3 is stable enough to port to, or upstream takes the change
 | Commit | Change | Spec |
 |---|---|---|
 | `03e8c36` | `files`, `externalAssets`, `node.externalAsset`, file aliases | Khronos MR 18 |
-| `580f925` | `uid`, `shapes`, new component types, `node.boundingVolume` | Khronos MR 6, 11, 17 |
+| `580f925` | `uid` (since removed from the spec and the fork), `shapes`, new component types, `node.boundingVolume` | Khronos MR 6, 11, 17 |
 | `1bdf3ca` | GLB v3 read and write (64-bit lengths, chunk encoding) | [#2594](https://github.com/KhronosGroup/glTF/issues/2594) |
 | `107dbb9` | Shape / bounding-volume defaults, `operator==`, no `matrix` on bounding volumes | Khronos MR 17 |
 | `0173613` | `plane` shape | Khronos MR 17 |
@@ -114,15 +117,14 @@ keep the fork until v3 is stable enough to port to, or upstream takes the change
 | `f85f9ff` | CMake / MSVC warning fixes (not 2.1) | — |
 | `830ab62` | Write `asset.minVersion` (it was parsed but never serialized) | glTF 2.0 "Asset" |
 | `a76edf3` | Accept float16 / int64 / uint64 accessors (any file using one failed to load) | Khronos MR 6 |
+| `7d91992` | Core `node.visible` (parsed, written when `false`, compared) | Khronos MR 19 |
+| `007dea7` | Core `material.emissiveStrength` (parsed, written when not 1, compared) | Khronos MR 19 |
 
 **Known gaps in the fork:**
-- `uid` is parsed on images, textures, meshes, nodes, scenes, materials, animations, samplers,
-  skins, cameras and lights, but not on accessors, buffers, buffer views, files, external assets or
-  shapes. <!-- PROVISIONAL(Khronos MR 11): confirm which objects may carry a uid. -->
 - Several BIN chunks (`buffer.chunk`), and a JSON chunk that is not first, are not read.
 - `convexMesh` and `mesh` shapes from the current draft are not parsed.
-- The core properties promoted by Khronos MR 19 (`material.emissiveStrength`, `node.visible`, WebP
-  without the extension) are not parsed.
+- Khronos MR 19's core properties are all parsed (`node.visible`, `material.emissiveStrength`); WebP
+  and quantization need no parsing.
 
 ---
 
@@ -130,7 +132,7 @@ keep the fork until v3 is stable enough to port to, or upstream takes the change
 
 `tests/gltf_2_1/generate_fixtures.py` describes small `.gltf` files, one per feature area, that
 `tests/test_gltf_2_1.cpp` loads and round-trips: `core_properties.gltf` groups the small core
-properties (thumbnail, shapes, bounding volumes, `uid`), and external assets get two folders
+properties (thumbnail, shapes, bounding volumes), and external assets get two folders
 (`external/` for references, files and images; `placement/` for how placed content is drawn).
 `exr_textures/` is not 2.1 but follows the same rule: a provisional loader extension gets a fixture. None of the official sample assets use 2.1 yet, so
 these are the only regression coverage.

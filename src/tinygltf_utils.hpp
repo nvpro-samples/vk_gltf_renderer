@@ -309,6 +309,7 @@ struct KHR_meshopt_compression
     MESHOPT_COMPRESSION_FILTER_OCTAHEDRAL,
     MESHOPT_COMPRESSION_FILTER_QUATERNION,
     MESHOPT_COMPRESSION_FILTER_EXPONENTIAL,
+    MESHOPT_COMPRESSION_FILTER_COLOR,  // EXT_meshopt_compression v1: YCoCg-encoded RGBA
   };
   int                            buffer{-1};
   size_t                         byteOffset{0};
@@ -1321,7 +1322,7 @@ void                       setDisplacement(tinygltf::Material& tmat, const KHR_m
 KHR_materials_emissive_strength getEmissiveStrength(const tinygltf::Material& tmat);
 void setEmissiveStrength(tinygltf::Material& tmat, const KHR_materials_emissive_strength& emissiveStrength);
 
-// Constant emissive radiance of a material: emissiveFactor * KHR_materials_emissive_strength. An emissive
+// Constant emissive radiance of a material: emissiveFactor * emissiveStrength. An emissive
 // texture is not part of it (the shader multiplies this radiance by the texture at the sampled point).
 // Returns vec3(0) when the material does not emit. Single source of truth for "is this an emissive area
 // light" -- used by the GPU emitter upload and the CPU-side emitter transform tracking.
@@ -1450,7 +1451,8 @@ std::string getTextureUiLabel(const tinygltf::Model& model, int textureIndex);
 void remapTextureExtensionImageSources(tinygltf::Texture& texture, const std::vector<int>& imageRemap);
 
 /*-------------------------------------------------------------------------------------------------
-> Retrieves the visibility of a node using `KHR_node_visibility`.
+> Retrieves the visibility of a node: the core glTF 2.1 `node.visible`. `KHR_node_visibility` is
+promoted into it when a file loads (`promoteNodeVisibility`), so the extension never reaches the model.
 
 Does not search up the node hierarchy, so e.g. if node A points to node B and
 node A is set to invisible and node B is set to visible, then
@@ -1459,6 +1461,40 @@ node B would not be visible due to node A.
 -------------------------------------------------------------------------------------------------*/
 KHR_node_visibility getNodeVisibility(const tinygltf::Node& node);
 void                setNodeVisibility(tinygltf::Node& node, const KHR_node_visibility& visibility);
+
+/*-------------------------------------------------------------------------------------------------
+> Moves every node's `KHR_node_visibility` into `node.visible`, then drops the extension from the
+node and from `extensionsUsed` / `extensionsRequired`. Run once per loaded model.
+-------------------------------------------------------------------------------------------------*/
+void promoteNodeVisibility(tinygltf::Model& model);
+
+/*-------------------------------------------------------------------------------------------------
+> Moves every material's `KHR_materials_emissive_strength` into the core `material.emissiveStrength`
+(glTF 2.1) and drops the extension, as `promoteNodeVisibility` does for nodes. Run once per loaded
+model. `getEmissiveStrength` reads the core property.
+-------------------------------------------------------------------------------------------------*/
+void promoteEmissiveStrength(tinygltf::Model& model);
+
+/*-------------------------------------------------------------------------------------------------
+> For a file saved as glTF 2.1: writes what Khronos MR 19 promoted to core instead of its extension.
+`EXT_texture_webp` becomes `texture.source` plus `image.mimeType` (kept when the texture has a
+fallback `source`), and `KHR_mesh_quantization` leaves `extensionsUsed` / `extensionsRequired`.
+Run on the copy being saved, before `syncExtensionsUsed`.
+-------------------------------------------------------------------------------------------------*/
+void demotePromotedExtensions(tinygltf::Model& model);
+
+/*-------------------------------------------------------------------------------------------------
+> Rewrites every stored `KHR_animation_pointer` target to its canonical path (`canonicalPointerPath`).
+Run once per loaded model, after the promote functions above.
+-------------------------------------------------------------------------------------------------*/
+void promoteAnimationPointers(tinygltf::Model& model);
+
+/*-------------------------------------------------------------------------------------------------
+> Rewrites the legacy pointer `/nodes/N/extensions/KHR_node_visibility/visible` to the core
+`/nodes/N/visible`, and `/materials/N/extensions/KHR_materials_emissive_strength/emissiveStrength` to
+`/materials/N/emissiveStrength`; any other path is returned unchanged.
+-------------------------------------------------------------------------------------------------*/
+std::string canonicalPointerPath(const std::string& path);
 
 /*-------------------------------------------------------------------------------------------------
 > Retrieves the hoverability of a node using `KHR_node_hoverability`.

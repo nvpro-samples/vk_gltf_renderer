@@ -363,12 +363,29 @@ void SetNodeExtensionCommand::apply(const tinygltf::Value& value)
   else
     node.extensions[m_extensionName] = value;
 
-  // Visibility feeds render-node visibility (subtree propagation) and shadow casting the TLAS mask;
-  // selectability/hoverability are pure node flags with no derived render state to refresh.
-  if(m_extensionName == KHR_NODE_VISIBILITY_EXTENSION_NAME)
-    m_scene.editor().updateVisibility(m_nodeIndex);
-  else if(m_extensionName == NV_NODE_SHADOW_CASTING_EXTENSION_NAME)
+  // Shadow casting feeds the TLAS mask; selectability/hoverability are pure node flags with no
+  // derived render state to refresh.
+  if(m_extensionName == NV_NODE_SHADOW_CASTING_EXTENSION_NAME)
     m_scene.editor().updateShadowCasting(m_nodeIndex);
+  m_scene.markNodeDirty(m_nodeIndex);
+}
+
+//--------------------------------------------------------------------------------------------------
+// SetNodeVisibleCommand
+//--------------------------------------------------------------------------------------------------
+
+SetNodeVisibleCommand::SetNodeVisibleCommand(nvvkgltf::Scene& scene, int nodeIndex, bool visible)
+    : m_scene(scene)
+    , m_nodeIndex(nodeIndex)
+    , m_newVisible(visible)
+{
+}
+
+void SetNodeVisibleCommand::apply(bool visible)
+{
+  tinygltf::utils::setNodeVisibility(m_scene.editor().getNodeForEdit(m_nodeIndex), {visible});
+  // Visibility propagates down the subtree into the render nodes and the TLAS.
+  m_scene.editor().updateVisibility(m_nodeIndex);
   m_scene.markNodeDirty(m_nodeIndex);
 }
 

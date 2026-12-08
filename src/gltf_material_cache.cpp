@@ -186,7 +186,7 @@ void populateShaderMaterial(shaderio::GltfShadeMaterial& dstMat, const tinygltf:
   handleTexture(dstMat.specularColorTexture, specular.specularColorTexture);
 #endif
 
-  // KHR_materials_emissive_strength is always applied: it only scales emissiveFactor, no
+  // emissiveStrength is always applied: it only scales emissiveFactor, no
   // struct field of its own. Default strength is 1.0 when the extension is absent.
   KHR_materials_emissive_strength emissiveStrength = tinygltf::utils::getEmissiveStrength(srcMat);
   dstMat.emissiveFactor *= emissiveStrength.emissiveStrength;

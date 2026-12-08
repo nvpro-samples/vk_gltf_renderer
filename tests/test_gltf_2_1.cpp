@@ -23,10 +23,12 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -102,7 +104,6 @@ void expectCoreProperties(const tinygltf::Model& model)
   // #38 thumbnail: an image referenced only by asset.thumbnail.
   ASSERT_GE(model.asset.thumbnail, 0);
   ASSERT_LT(model.asset.thumbnail, static_cast<int>(model.images.size()));
-  EXPECT_EQ(model.images[model.asset.thumbnail].uid, "thumbnail-image");
 
   // #36 shapes: one of each type, in order.
   ASSERT_EQ(model.shapes.size(), 5u);
@@ -116,20 +117,22 @@ void expectCoreProperties(const tinygltf::Model& model)
   EXPECT_EQ(model.shapes[4].type, "plane");
   EXPECT_DOUBLE_EQ(model.shapes[4].plane.sizeX, 4.0);
 
-  // #32 uid and #37 bounding volumes, on the two-level hierarchy. Scene::load adds no camera
+  // #37 bounding volumes, on the two-level hierarchy. Scene::load adds no camera
   // node when the file has none.
   ASSERT_GE(model.nodes.size(), 2u);
-  EXPECT_EQ(model.nodes[0].uid, "root-node");
   EXPECT_EQ(model.nodes[0].boundingVolume.shape, 0);
   EXPECT_EQ(model.nodes[0].boundingVolume.translation, (std::vector<double>{0.5, 0.0, 0.0}));
-  EXPECT_EQ(model.nodes[1].uid, "quad-node");
   EXPECT_EQ(model.nodes[1].boundingVolume.shape, 1);
   ASSERT_EQ(model.meshes.size(), 1u);
-  EXPECT_EQ(model.meshes[0].uid, "quad-mesh");
   ASSERT_EQ(model.materials.size(), 1u);
-  EXPECT_EQ(model.materials[0].uid, "quad-mesh-material");
   ASSERT_EQ(model.scenes.size(), 1u);
-  EXPECT_EQ(model.scenes[0].uid, "main-scene");
+
+  // uniqueIds (Khronos PR 2717): the map keeps every UID and its pointer.
+  ASSERT_EQ(model.uniqueIds.size(), 2u);
+  EXPECT_EQ(model.uniqueIds[0].first, "rootNode");
+  EXPECT_EQ(model.uniqueIds[0].second.pointer, "/nodes/0");
+  EXPECT_EQ(model.uniqueIds[1].first, "quadMaterial");
+  EXPECT_EQ(model.uniqueIds[1].second.pointer, "/materials/0");
 }
 
 TEST_F(Gltf21Test, CoreProperties_Load)
@@ -150,6 +153,105 @@ TEST_F(Gltf21Test, CoreProperties_RoundTrip)
     const std::filesystem::path saved = m_tempDir / name;
     ASSERT_TRUE(scene.save(saved));
     expectCoreProperties(readRaw(saved));
+  }
+}
+
+//--------------------------------------------------------------------------------------------------
+// node.visible (Khronos MR 19)
+//--------------------------------------------------------------------------------------------------
+
+// Whether the render node drawn for glTF node `nodeIndex` is visible.
+bool drawnVisible(const nvvkgltf::Scene& scene, int nodeIndex)
+{
+  for(const nvvkgltf::RenderNode& rn : scene.getRenderNodes())
+    if(rn.refNodeID == nodeIndex)
+      return rn.visible;
+  ADD_FAILURE() << "node " << nodeIndex << " has no render node";
+  return true;
+}
+
+// The core property loads, hides the node's render node, and survives a save as glTF 2.1.
+TEST_F(Gltf21Test, NodeVisible_CoreRoundTrip)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "node_visibility/core.gltf"));
+  EXPECT_TRUE(scene.getModel().nodes[0].visible);
+  EXPECT_FALSE(scene.getModel().nodes[1].visible);
+  EXPECT_TRUE(drawnVisible(scene, 0));
+  EXPECT_FALSE(drawnVisible(scene, 1));
+
+  const std::filesystem::path saved = m_tempDir / "core.gltf";
+  ASSERT_TRUE(scene.save(saved));
+  const tinygltf::Model raw = readRaw(saved);
+  EXPECT_EQ(raw.asset.version, "2.1");
+  EXPECT_TRUE(raw.nodes[0].visible);
+  EXPECT_FALSE(raw.nodes[1].visible);
+}
+
+// A 2.0 file with KHR_node_visibility becomes the core property: no extension in memory, and the
+// save is 2.1 with `visible` and no extension.
+TEST_F(Gltf21Test, NodeVisible_LegacyExtensionIsPromoted)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "node_visibility/legacy.gltf"));
+  const tinygltf::Model& model = scene.getModel();
+  EXPECT_FALSE(model.nodes[1].visible);
+  EXPECT_FALSE(model.nodes[1].extensions.contains(KHR_NODE_VISIBILITY_EXTENSION_NAME));
+  EXPECT_EQ(std::count(model.extensionsUsed.begin(), model.extensionsUsed.end(), KHR_NODE_VISIBILITY_EXTENSION_NAME), 0);
+  EXPECT_FALSE(drawnVisible(scene, 1));
+
+  const std::filesystem::path saved = m_tempDir / "legacy.gltf";
+  ASSERT_TRUE(scene.save(saved));
+  const tinygltf::Model raw = readRaw(saved);
+  EXPECT_EQ(raw.asset.version, "2.1");
+  EXPECT_FALSE(raw.nodes[1].visible);
+  EXPECT_FALSE(raw.nodes[1].extensions.contains(KHR_NODE_VISIBILITY_EXTENSION_NAME));
+  EXPECT_EQ(std::count(raw.extensionsUsed.begin(), raw.extensionsUsed.end(), KHR_NODE_VISIBILITY_EXTENSION_NAME), 0);
+}
+
+// A save that would change the version reports it instead of writing, so the UI can ask first; the
+// same save without the question writes the file.
+TEST_F(Gltf21Test, Save_ReportsAVersionChangeBeforeWriting)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "node_visibility/legacy.gltf"));
+  const std::filesystem::path saved = m_tempDir / "ask.gltf";
+
+  nvvkgltf::SaveVersionChange change;
+  EXPECT_FALSE(scene.save(saved, false, &change));
+  EXPECT_EQ(change.from, "2.0");
+  EXPECT_EQ(change.to, "2.1");
+  EXPECT_EQ(change.feature, "node.visible");
+  EXPECT_FALSE(std::filesystem::exists(saved));
+
+  EXPECT_TRUE(scene.save(saved));
+  EXPECT_TRUE(std::filesystem::exists(saved));
+}
+
+// PROVISIONAL(Khronos MR 19): with both present the extension wins, so a 2.0 reader shows the same
+// thing: extension true + core false is shown, extension false + core true is hidden.
+TEST_F(Gltf21Test, NodeVisible_ExtensionOverridesCore)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "node_visibility/override.gltf"));
+  EXPECT_FALSE(scene.getModel().nodes[0].visible);
+  EXPECT_TRUE(scene.getModel().nodes[1].visible);
+  EXPECT_FALSE(drawnVisible(scene, 0));
+  EXPECT_TRUE(drawnVisible(scene, 1));
+}
+
+// The `visible` animation path (STEP, keys at 0/1/2 = shown/hidden/shown) reaches the render node.
+TEST_F(Gltf21Test, NodeVisible_AnimationPath)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "node_visibility/animated.gltf"));
+  ASSERT_EQ(scene.animation().getNumAnimations(), 1);
+  for(const auto& [time, expected] : {std::pair{0.5f, true}, std::pair{1.5f, false}, std::pair{0.5f, true}})
+  {
+    scene.animation().getAnimationInfo(0).currentTime = time;
+    ASSERT_TRUE(scene.animation().updateAnimation(0));
+    EXPECT_EQ(scene.getModel().nodes[1].visible, expected) << "t=" << time;
+    EXPECT_EQ(drawnVisible(scene, 1), expected) << "t=" << time;
   }
 }
 
@@ -866,7 +968,7 @@ TEST(GltfVersion, DetectsEachGltf21Feature)
     std::function<void(tinygltf::Model&)> apply;
   };
   const Case cases[] = {
-      {"uid", [](tinygltf::Model& m) { m.nodes[0].uid = "node"; }},
+      {"uniqueIds", [](tinygltf::Model& m) { m.uniqueIds.push_back({"node", tinygltf::UniqueId{}}); }},
       {"shape", [](tinygltf::Model& m) { m.shapes.emplace_back().type = "sphere"; }},
       {"thumbnail", [](tinygltf::Model& m) { m.asset.thumbnail = 0; }},
       {"float16 accessor", [](tinygltf::Model& m) { m.accessors[1].componentType = TINYGLTF_COMPONENT_TYPE_HALF_FLOAT; }},
@@ -941,7 +1043,7 @@ TEST_F(Gltf21Test, Version_SavePolicy)
   // Editing a 2.0-only scene into using a 2.1 feature upgrades the saved version.
   nvvkgltf::Scene scene;
   ASSERT_TRUE(scene.load(kFixtures / "version/plain_2_1.gltf"));
-  scene.getModel().nodes[0].uid = "edited";
+  scene.getModel().nodes[0].visible = false;
   ASSERT_TRUE(scene.save(m_tempDir / "edited.gltf"));
   EXPECT_EQ(readRaw(m_tempDir / "edited.gltf").asset.version, "2.1");
 }
@@ -1025,6 +1127,270 @@ TEST_F(Gltf21Test, ExrTextures_LoadAndDecode)
     EXPECT_EQ(decoded.size.height, 32u);
   }
   EXPECT_FALSE(std::filesystem::exists(kFixtures / "exr_textures" / model.images[3].uri));
+}
+
+//--------------------------------------------------------------------------------------------------
+// Promoted extensions on save (Khronos MR 19): WebP and quantization
+//--------------------------------------------------------------------------------------------------
+
+TEST(GltfVersion, SaveAs21WritesCoreWebpAndDropsQuantization)
+{
+  tinygltf::Model model;
+  model.images.resize(2);
+  model.textures.resize(3);
+  // Texture 0: WebP only. Texture 1: WebP with a fallback source. Texture 2: no WebP.
+  tinygltf::Value::Object webp0;
+  webp0["source"]                                               = tinygltf::Value(0);
+  model.textures[0].extensions[EXT_TEXTURE_WEBP_EXTENSION_NAME] = tinygltf::Value(webp0);
+  tinygltf::Value::Object webp1;
+  webp1["source"]                                               = tinygltf::Value(1);
+  model.textures[1].extensions[EXT_TEXTURE_WEBP_EXTENSION_NAME] = tinygltf::Value(webp1);
+  model.textures[1].source                                      = 0;
+  model.extensionsUsed     = {EXT_TEXTURE_WEBP_EXTENSION_NAME, "KHR_mesh_quantization"};
+  model.extensionsRequired = {"KHR_mesh_quantization"};
+
+  tinygltf::utils::demotePromotedExtensions(model);
+
+  EXPECT_EQ(model.textures[0].source, 0);
+  EXPECT_TRUE(model.textures[0].extensions.empty());
+  EXPECT_EQ(model.images[0].mimeType, "image/webp");
+  // The fallback source is not overwritten, so the extension stays.
+  EXPECT_EQ(model.textures[1].source, 0);
+  EXPECT_TRUE(model.textures[1].extensions.contains(EXT_TEXTURE_WEBP_EXTENSION_NAME));
+  EXPECT_TRUE(model.extensionsRequired.empty());
+  EXPECT_EQ(std::count(model.extensionsUsed.begin(), model.extensionsUsed.end(), "KHR_mesh_quantization"), 0);
+}
+
+TEST(GltfVersion, EmissiveStrengthIsCoreAndRoundTripsThroughTinygltf)
+{
+  tinygltf::Model model;
+  model.asset.version = "2.1";
+  model.materials.resize(2);
+  tinygltf::Value::Object ext;
+  ext["emissiveStrength"]                                                       = tinygltf::Value(5.0);
+  model.materials[0].extensions[KHR_MATERIALS_EMISSIVE_STRENGTH_EXTENSION_NAME] = tinygltf::Value(ext);
+  model.extensionsUsed = {KHR_MATERIALS_EMISSIVE_STRENGTH_EXTENSION_NAME};
+
+  // Load side: the extension becomes the core property and goes away.
+  tinygltf::utils::promoteEmissiveStrength(model);
+  EXPECT_DOUBLE_EQ(model.materials[0].emissiveStrength, 5.0);
+  EXPECT_DOUBLE_EQ(model.materials[1].emissiveStrength, 1.0);
+  EXPECT_TRUE(model.materials[0].extensions.empty());
+  EXPECT_TRUE(model.extensionsUsed.empty());
+
+  // The fork writes and reads core emissiveStrength (and nothing for the default).
+  tinygltf::TinyGLTF writer;
+  std::stringstream  stream;
+  ASSERT_TRUE(writer.WriteGltfSceneToStream(&model, stream, false, false));
+  tinygltf::Model reloaded;
+  std::string     err, warn;
+  ASSERT_TRUE(writer.LoadASCIIFromString(&reloaded, &err, &warn, stream.str().c_str(),
+                                         static_cast<unsigned>(stream.str().size()), ""))
+      << err;
+  ASSERT_EQ(reloaded.materials.size(), 2u);
+  EXPECT_DOUBLE_EQ(reloaded.materials[0].emissiveStrength, 5.0);
+  EXPECT_DOUBLE_EQ(reloaded.materials[1].emissiveStrength, 1.0);
+
+  // A non-default strength makes the file 2.1; the default does not.
+  EXPECT_EQ(nvvkgltf::findGltf21Feature(reloaded), "material.emissiveStrength");
+  reloaded.materials[0].emissiveStrength = 1.0;
+  EXPECT_TRUE(nvvkgltf::findGltf21Feature(reloaded).empty());
+}
+
+// uniqueIds is passed through as it is: the entries keep their file order (not sorted) through a
+// load and write. A repeated UID is read twice, but the writer replaces a repeated key.
+TEST(GltfVersion, UniqueIdsKeepFileOrder)
+{
+  const std::string json =
+      R"({"asset":{"version":"2.1"},"uniqueIds":{"zeta":{"pointer":"/nodes/0"},"alpha":{"pointer":"/nodes/1"},"mu":{"pointer":"/nodes/2"}}})";
+  tinygltf::TinyGLTF loader;
+  tinygltf::Model    model;
+  std::string        err, warn;
+  ASSERT_TRUE(loader.LoadASCIIFromString(&model, &err, &warn, json.c_str(), static_cast<unsigned>(json.size()), "")) << err;
+  ASSERT_EQ(model.uniqueIds.size(), 3u);
+  EXPECT_EQ(model.uniqueIds[0].first, "zeta");
+  EXPECT_EQ(model.uniqueIds[1].first, "alpha");
+  EXPECT_EQ(model.uniqueIds[2].first, "mu");
+  EXPECT_EQ(model.uniqueIds[2].second.pointer, "/nodes/2");
+
+  std::stringstream stream;
+  ASSERT_TRUE(loader.WriteGltfSceneToStream(&model, stream, false, false));
+  tinygltf::Model reloaded;
+  ASSERT_TRUE(loader.LoadASCIIFromString(&reloaded, &err, &warn, stream.str().c_str(),
+                                         static_cast<unsigned>(stream.str().size()), ""))
+      << err;
+  EXPECT_EQ(reloaded.uniqueIds, model.uniqueIds);
+}
+
+TEST(GltfVersion, CoreWebpReferenceIsGltf21ButTheExtensionIsNot)
+{
+  tinygltf::Model model;
+  model.images.resize(2);
+  model.images[0].mimeType = "image/webp";
+  model.textures.resize(1);
+
+  // WebP only through EXT_texture_webp: still 2.0 (the texture's own source is the fallback).
+  tinygltf::Value::Object webp;
+  webp["source"]                                                = tinygltf::Value(0);
+  model.textures[0].extensions[EXT_TEXTURE_WEBP_EXTENSION_NAME] = tinygltf::Value(webp);
+  model.textures[0].source                                      = 1;
+  EXPECT_TRUE(nvvkgltf::findGltf21Feature(model).empty());
+
+  // WebP through texture.source: core 2.1, which is what a 2.1 save of the extension writes.
+  model.textures[0].source = 0;
+  model.textures[0].extensions.clear();
+  EXPECT_EQ(nvvkgltf::findGltf21Feature(model), "texture.source WebP image");
+}
+
+TEST(GltfVersion, EmissiveStrengthPointerIsRewrittenToTheCoreProperty)
+{
+  EXPECT_EQ(tinygltf::utils::canonicalPointerPath("/materials/3/extensions/KHR_materials_emissive_strength/emissiveStrength"),
+            "/materials/3/emissiveStrength");
+  EXPECT_EQ(tinygltf::utils::canonicalPointerPath("/materials/3/emissiveStrength"), "/materials/3/emissiveStrength");
+
+  tinygltf::Model model;
+  model.animations.resize(1);
+  tinygltf::AnimationChannel& channel = model.animations[0].channels.emplace_back();
+  tinygltf::Value::Object     pointer;
+  pointer["pointer"] = tinygltf::Value(std::string("/materials/0/extensions/KHR_materials_emissive_strength/emissiveStrength"));
+  channel.target_path                                = "pointer";
+  channel.target_extensions["KHR_animation_pointer"] = tinygltf::Value(pointer);
+
+  tinygltf::utils::promoteAnimationPointers(model);
+
+  std::string stored;
+  tinygltf::utils::getValue(channel.target_extensions["KHR_animation_pointer"], "pointer", stored);
+  EXPECT_EQ(stored, "/materials/0/emissiveStrength");
+}
+
+//--------------------------------------------------------------------------------------------------
+// Embedded files and aliases, and GLB version 3
+//--------------------------------------------------------------------------------------------------
+
+// The bytes of the one file the owner stores itself: a WebP header, base64 in a buffer.
+const std::vector<unsigned char> kEmbeddedWebp = {'R', 'I', 'F', 'F', 'a', 'b', 'c', 'd',
+                                                  'W', 'E', 'B', 'P', 'V', 'P', '8', ' '};
+
+// An owner that places child.gltf and aliases the child's texture name "tex.webp" (a file that does not
+// exist on disk) to a WebP stored in the owner's own buffer.
+void writeEmbeddedAliasScene(const std::filesystem::path& dir)
+{
+  const auto write = [&](const char* name, const std::string& text) {
+    std::ofstream(dir / name, std::ios::binary) << text;
+  };
+  write("child.gltf", R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"child"}],
+    "images":[{"uri":"tex.webp"}],"textures":[{"source":0}],
+    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]})");
+  write("owner.gltf", R"({"asset":{"version":"2.1"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"place","externalAsset":0}],
+    "buffers":[{"byteLength":16,"uri":"data:application/octet-stream;base64,UklGRmFiY2RXRUJQVlA4IA=="}],
+    "bufferViews":[{"buffer":0,"byteLength":16}],
+    "files":[{"uri":"child.gltf","mimeType":"model/gltf+json","aliases":[{"alias":"tex.webp","file":1}]},
+             {"bufferView":0,"mimeType":"image/webp"}],
+    "externalAssets":[{"file":0}]})");
+}
+
+// The index of the image holding the embedded WebP, or -1.
+int findEmbeddedImage(const tinygltf::Model& model)
+{
+  for(size_t i = 0; i < model.images.size(); i++)
+    if(model.images[i].image == kEmbeddedWebp)
+      return static_cast<int>(i);
+  return -1;
+}
+
+// The aliased image takes the owner's bytes and not a file of that name; and it survives saving as a
+// .glb (version 2 and 3), as a .gltf, and flattened, which writes it as a data: URI of the right type.
+TEST_F(Gltf21Test, EmbeddedAlias_RoundTrips)
+{
+  writeEmbeddedAliasScene(m_tempDir);
+
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(m_tempDir / "owner.gltf"));
+  const int image = findEmbeddedImage(scene.getModel());
+  ASSERT_GE(image, 0) << "the aliased image did not get the embedded bytes";
+  EXPECT_TRUE(scene.getModel().images[image].uri.empty());
+
+  // Saved next to the child, the references stay: the owner keeps its files[] and the bytes.
+  for(const int version : {2, 3})
+  {
+    const std::filesystem::path saved = m_tempDir / fmt::format("owner_v{}.glb", version);
+    scene.setSaveGlbVersion(version);
+    ASSERT_TRUE(scene.save(saved)) << version;
+    const tinygltf::Model raw = readRaw(saved);
+    EXPECT_EQ(raw.files.size(), 2u) << version;
+    EXPECT_GE(raw.files[1].bufferView, 0) << version;
+
+    nvvkgltf::Scene reloaded;
+    ASSERT_TRUE(reloaded.load(saved)) << version;
+    EXPECT_GE(findEmbeddedImage(reloaded.getModel()), 0) << version;
+  }
+  scene.setSaveGlbVersion(0);
+
+  const std::filesystem::path saved = m_tempDir / "owner_saved.gltf";
+  ASSERT_TRUE(scene.save(saved));
+  nvvkgltf::Scene reloaded;
+  ASSERT_TRUE(reloaded.load(saved));
+  EXPECT_GE(findEmbeddedImage(reloaded.getModel()), 0);
+
+  // Flattened, the image is written as a data: URI whose media type names the bytes, and reads back.
+  const std::filesystem::path flat = m_tempDir / "flat" / "owner_flat.gltf";
+  std::filesystem::create_directories(flat.parent_path());
+  ASSERT_TRUE(scene.save(flat, /*selfContained=*/true));
+  std::ifstream     flatFile(flat, std::ios::binary);
+  const std::string flatText((std::istreambuf_iterator<char>(flatFile)), std::istreambuf_iterator<char>());
+  EXPECT_NE(flatText.find("data:image/webp;base64,UklGRmFiY2RXRUJQVlA4IA=="), std::string::npos)
+      << "the image is not written as a data:image/webp URI";
+  nvvkgltf::Scene flatReloaded;
+  ASSERT_TRUE(flatReloaded.load(flat));
+  EXPECT_GE(findEmbeddedImage(flatReloaded.getModel()), 0);
+}
+
+// The alias target can also be a data: URI, including one of a WebP image.
+TEST_F(Gltf21Test, EmbeddedAlias_DataUriWebpTarget)
+{
+  writeEmbeddedAliasScene(m_tempDir);
+  std::ifstream     in(m_tempDir / "owner.gltf", std::ios::binary);
+  std::string       text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const std::string stored = R"({"bufferView":0,"mimeType":"image/webp"})";
+  ASSERT_NE(text.find(stored), std::string::npos);
+  text.replace(text.find(stored), stored.size(), R"({"uri":"data:image/webp;base64,UklGRmFiY2RXRUJQVlA4IA==","mimeType":"image/webp"})");
+  in.close();
+  std::ofstream(m_tempDir / "owner.gltf", std::ios::binary) << text;
+
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(m_tempDir / "owner.gltf"));
+  EXPECT_GE(findEmbeddedImage(scene.getModel()), 0);
+}
+
+// An alias that names unreadable embedded bytes fails the child's load; it does not fall back to a file of
+// that name on disk.
+TEST_F(Gltf21Test, EmbeddedAlias_UnreadableTargetFailsTheChild)
+{
+  writeEmbeddedAliasScene(m_tempDir);
+  {
+    std::ifstream     in(m_tempDir / "owner.gltf", std::ios::binary);
+    std::string       text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string good = R"({"bufferView":0,"mimeType":"image/webp"})";
+    ASSERT_NE(text.find(good), std::string::npos);
+    text.replace(text.find(good), good.size(), R"({"bufferView":99,"mimeType":"image/webp"})");
+    std::ofstream(m_tempDir / "owner.gltf", std::ios::binary) << text;
+  }
+  std::ofstream(m_tempDir / "tex.webp", std::ios::binary) << "an unrelated file of the same name";
+
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(m_tempDir / "owner.gltf"));
+  EXPECT_TRUE(scene.getModel().images.empty()) << "the child loaded although its alias target is unreadable";
+}
+
+// An unsupported version is refused, not written as version 2.
+TEST_F(Gltf21Test, GlbVersion_UnsupportedIsRefused)
+{
+  writeEmbeddedAliasScene(m_tempDir);
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(m_tempDir / "owner.gltf"));
+  scene.setSaveGlbVersion(1);
+  EXPECT_FALSE(scene.save(m_tempDir / "v1.glb"));
+  EXPECT_FALSE(std::filesystem::exists(m_tempDir / "v1.glb"));
 }
 
 }  // namespace

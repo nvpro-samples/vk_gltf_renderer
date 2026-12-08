@@ -384,11 +384,6 @@ any number of files, yield **one BLAS, N TLAS instances**; so do N files reading
 shared `.bin`. Verify with the BLAS count (the `Scene:` line of the log) when a file is placed more
 than once.
 
-The draft `uid` doesn't serve here: it is unique within its file only, so the same uid in two files
-says nothing about their content. A reference to an object of another file would pair the file with
-the uid, which core glTF 2.1 doesn't define; the buffer file and byte range is the identity a
-library file already states.
-
 ---
 
 ## 7. Saving
@@ -434,6 +429,14 @@ by canonical source path so a file shared by several entries is copied at most o
 **copies** into `images/` with a uniquified name and rewrites the URI. See the `uriBySource` loop in
 `Scene::save` (`gltf_scene.cpp`) for the exact rules.
 
+### GLB container version (`.glb` only)
+
+A `.glb` is written as version 3 when the scene was loaded from a version 3 file, or when its data
+no longer fits version 2 (4 GiB); otherwise as version 2. The `saveGlbVersion` setting
+(`--saveGlbVersion 2|3`, `0` = automatic, the default) forces one. Forcing 2 on data that does not
+fit fails with an error instead of writing truncated lengths. Files that the scene stores itself
+(`files[].bufferView`) survive a save: compaction keeps their buffer views.
+
 ---
 
 ## 8. File / symbol map
@@ -455,9 +458,11 @@ by canonical source path so a file shared by several entries is copied at most o
 
 ## 9. Known limitations / deferred work
 
-- **Embedded external assets** (`file.bufferView` / `data:` URI) are not yet resolved — only
-  external file `uri`s. This also applies to `FileAlias` targets: an alias whose `file` is stored
-  in a `bufferView`/`data:` URI is skipped (only `uri`-backed alias targets are honored).
+- **Embedded external assets** (`file.bufferView` / `data:` URI) and `FileAlias` targets stored that
+  way are resolved: the bytes are read from the referencing file's buffers while it is loaded and
+  parsed from memory. An embedded file has no location, so it is given a name next to its owner
+  (`<owner>#file<index>.gltf|.glb`): its relative URIs resolve from the owner's folder, and it is
+  loaded once per owner and alias context.
 - **Save to a different folder** does not relocate/copy the referenced files or rewrite relative
   `file.uri`s (fine for save-in-place).
 - **Animated, skinned, lit content, and content that places a file, is copied as nodes** per

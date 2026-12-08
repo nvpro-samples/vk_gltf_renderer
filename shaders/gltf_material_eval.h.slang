@@ -327,7 +327,7 @@ bsdf::Material evaluateMaterial(in GltfShadeMaterial material, MeshState state, 
   float3 Nc                 = float3(0.0F, 0.0F, 1.0F);  // the clearcoat normal (world), the shading normal by default
   float  clearcoatRoughness = 0.0F;
   float  sheenRoughness     = 0.0F;
-  float3 transmissionColor = float3(1.0F);  // the tint of the specular BTDF: the material's baseColor
+  float3 transmissionColor  = float3(1.0F);  // the tint of the specular BTDF: the material's baseColor
 
   // The core part: base color, metallic-roughness, occlusion, normal map, emission, opacity and the frame (evaluateMaterialCore)
   float3 N;
@@ -468,8 +468,8 @@ bsdf::Material evaluateMaterial(in GltfShadeMaterial material, MeshState state, 
     // Rotate the anisotropy direction in the tangent space.
     const float s       = material.anisotropyRotation.x;
     const float c       = material.anisotropyRotation.y;
-    anisotropyDirection = float2(c * anisotropyDirection.x + s * anisotropyDirection.y,
-                                 c * anisotropyDirection.y - s * anisotropyDirection.x);
+    anisotropyDirection = float2(c * anisotropyDirection.x - s * anisotropyDirection.y,
+                                 s * anisotropyDirection.x + c * anisotropyDirection.y);
 
     // Update the tangent to be along the anisotropy direction in tangent space.
     const float3 T_aniso = T * anisotropyDirection.x + B * anisotropyDirection.y;
@@ -518,7 +518,7 @@ bsdf::Material evaluateMaterial(in GltfShadeMaterial material, MeshState state, 
   // The residual specular BTDF stays tinted by the material's own baseColor whatever the scatter block does to the diffuse color below
   // (the spec: mix(specular_btdf * baseColor, scatter_bsdf(multiscatterColor, g), scatterStrength)).
   transmissionColor = mat.core.baseColor;
-  mat.diffuseColor  = mat.core.baseColor;  // the scatter block below blends this one, not the base color the metal reads
+  mat.diffuseColor = mat.core.baseColor;  // the scatter block below blends this one, not the base color the metal reads
 
 #if GLTF_USE_SCATTER
   // KHR_materials_scatter. Applied after diffuse transmission (the thin-walled mode overrides
@@ -605,8 +605,7 @@ bsdf::Material evaluateMaterial(in GltfShadeMaterial material, MeshState state, 
         float3 diffuseBaseColor = mat.diffuseColor;
         mat.diffuseTransmissionColor =
             lerp(mat.diffuseTransmissionColor, multiscatterColor, forwardWeight / max(baseTransWeight + forwardWeight, 1e-6));
-        mat.diffuseColor =
-            lerp(diffuseBaseColor, multiscatterColor, backwardWeight / max(baseReflWeight + backwardWeight, 1e-6));
+        mat.diffuseColor = lerp(diffuseBaseColor, multiscatterColor, backwardWeight / max(baseReflWeight + backwardWeight, 1e-6));
         // The diffuse reflection has its own color now; the metal keeps the base color, and the residual specular BTDF keeps the material's
         // own baseColor in `transmissionColor` (set before this block), which the BSDF reads directly.
       }

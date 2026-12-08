@@ -166,9 +166,10 @@ struct Settings
   nvvkgltf::TextureBinding isolateBinding;          // which use of a texture in that material; texture < 0: none
   int                      isolateChannel = 0;      // 0 = RGB, 1..4 = R, G, B, A
   bool                     isolateSrgb    = false;  // color data (base color, emissive, ...): show it as authored
-  bool                     wireframe      = false;  // Wireframe overlay on rendered meshes
-  shaderio::EnvSystem      envSystem      = shaderio::EnvSystem::eSky;  // Environment system: Sky or HDR
-  bool                     showAxis       = true;                       // Show the axis (bottom left)
+  int  saveGlbVersion           = 0;  // .glb container written by save: 0 = auto (loaded version, 3 if > 4 GiB), 2, 3
+  bool wireframe                = false;                      // Wireframe overlay on rendered meshes
+  shaderio::EnvSystem envSystem = shaderio::EnvSystem::eSky;  // Environment system: Sky or HDR
+  bool                showAxis  = true;                       // Show the axis (bottom left)
 
   bool showNodeIcons = true;  // Glyph of every light and camera (the selected one is always shown)
 

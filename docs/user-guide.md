@@ -97,10 +97,12 @@ Open the row's settings button to edit:
 - **Intensity** — overall NR effect strength.
 - **Local Tone** — adjusts local luminance contrast.
 - **Local Structure** — sharpens or smooths local detail; most visible on high-frequency surfaces.
-- **Global Tone** — adjusts global tone mapping strength applied by NR.
 - **Skin Structure** — NR-specific skin-detail preservation.
-- **Style** — NR processing style preset (SDK-defined).
+- **Preset** — NR network preset (`DLSSNR.Hint.Render.Preset`); Default lets the SDK choose. Changing it recreates the feature.
+- **Style (experimental)** — raw `DLSSNR.Style` value. The SDK does not document its meaning; it is not the preset.
 - **Auto Mask** — let NR derive its own per-pixel mask instead of using `EXT_DLSS_NR`.
+- **Mask Blend** — how `EXT_DLSS_NR` masks and Auto Mask combine when both apply (path tracer): *None* lets the
+  material mask win; *Mean*, *Min* and *Max* combine the two.
 
 **Per-material NR mask (`EXT_DLSS_NR`):** Add the `EXT_DLSS_NR` extension to any material in the
 **Material Extensions** section of the Inspector to override NR strengths per object. Each channel
@@ -111,7 +113,7 @@ multiplies the corresponding global setting for pixels covered by that material:
 | Intensity | Intensity |
 | Local Tone | Local Tone |
 | Local Structure | Local Structure |
-| Global Tone | Global Tone |
+| Global Tone | (no global slider; the SDK has no global-tone parameter) |
 
 Default `(1, 1, 1, 1)` leaves global values unchanged. Set a channel to `0` to fully suppress
 that effect on the material's pixels. This enables per-character NR tuning — for example, disabling
@@ -681,11 +683,11 @@ scenes), and
 
 ### Visibility
 
-Nodes with the `KHR_node_visibility` extension can be toggled visible/hidden directly from the hierarchy. Visibility propagates to children and is reflected in both renderers immediately.
+Any node can be toggled visible/hidden from the hierarchy or the Inspector's **Visible** checkbox. Visibility propagates to children, is reflected in both renderers immediately, and can be animated (`visible` animation path, or a `KHR_animation_pointer` to the node). It is the core glTF 2.1 `node.visible` property: a loaded `KHR_node_visibility` extension is converted into it, and a save that has a hidden node declares glTF 2.1.
 
 ### Selectability & Hoverability
 
-The Inspector's node **Transform** panel exposes two interaction flags, next to **Visible**:
+The Inspector's node **Node extensions** panel exposes two interaction flags:
 
 - **Selectable** (`KHR_node_selectability`) — when unchecked, clicking the node (or any of its children) in the viewport no longer selects it. Selection instead falls through to the nearest selectable ancestor, or is cleared if none exists. This lets an author mark decorative or grouping geometry as non-pickable while still selecting the meaningful parent object.
 - **Hoverable** (`KHR_node_hoverability`) — a companion flag intended for hover interactions (primarily consumed by `KHR_interactivity`). It is parsed, editable, and preserved on save.

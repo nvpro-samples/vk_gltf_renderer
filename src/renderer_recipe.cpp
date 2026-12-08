@@ -28,6 +28,7 @@
 
 #include <nvutils/file_operations.hpp>
 
+#include "image_webp_writer.hpp"
 #include "renderer.hpp"
 #include "ui_render_image.hpp"
 
@@ -150,6 +151,13 @@ bool GltfRenderer::startStillRender(const render_image::Options& options, std::s
   if(m_resources.settings.renderSystem != RenderingMode::ePathtracer)
   {
     error = "Render Image uses the path tracer: switch the renderer to it first";
+    return false;
+  }
+
+  if(nvutils::extensionMatches(options.output, ".webp")
+     && (static_cast<uint32_t>(options.size.x) > kMaxWebpSaveDimension || static_cast<uint32_t>(options.size.y) > kMaxWebpSaveDimension))
+  {
+    error = "WebP stores at most " + std::to_string(kMaxWebpSaveDimension) + " pixels per side: pick a smaller size or another format";
     return false;
   }
 

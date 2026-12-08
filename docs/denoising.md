@@ -326,10 +326,11 @@ MV are in render-pixel space; NR operates at display resolution. `InMVecScaleX/Y
 | `intensity` | `InIntensity` | [0, 1] |
 | `localToneStrength` | `InLocalToneStrength` | [0, 1] |
 | `localStructureStrength` | `InLocalStructureStrength` | [0, 1] |
-| `globalToneStrength` | `InGlobalToneStrength` | [0, 1] |
 | `skinStructureStrength` | `InSkinStructureStrength` | [0, 1] |
-| `style` | `InStyle` | SDK enum |
+| `renderPreset` | `DLSSNR.Hint.Render.Preset` (create time) | `NVSDK_NGX_DLSSNR_Hint_Render_Preset` |
+| `style` | `InStyle` | undocumented in the SDK (raw integer; <!-- DRIFT? semantics unconfirmed --> not the preset) |
 | `useAutoMask` | `InUseAutoMask` | bool |
+| `maskBlendMode` | `InMaskBlendMode` | `NVSDK_NGX_DLSSNR_Mask_Blend_Mode` |
 
 These are edited in the DLSS panel's NR settings pane and apply globally to the entire image.
 
@@ -343,7 +344,7 @@ values per pixel:
 | R | intensity mask | 1.0 |
 | G | local tone strength mask | 1.0 |
 | B | local structure strength mask | 1.0 |
-| A | global tone strength mask | 1.0 |
+| A | global tone strength mask (the SDK has no global-tone parameter; <!-- DRIFT? unverified whether NGX still reads alpha --> channel kept) | 1.0 |
 
 `(1, 1, 1, 1)` is a no-op (global values pass through unchanged). Setting a channel to 0 disables
 that effect for the covered pixels. This enables per-character / per-object NR tuning — e.g.
@@ -369,8 +370,8 @@ This is exposed as the `EXT_DLSS_NR` glTF material extension. The full pipeline:
 
 4. **NGX wiring** — `Dlss::evaluateNr()` reads `eNrMask` directly from `m_innerGBuffer` (Kind::RR
    only) and passes it as `pInControlMask` with `InControlMaskSubrectSize` at render resolution.
-   When a mask is present, `InUseAutoMask = 0`; when absent (Kind::SR or path tracer not active),
-   it falls back to the `useAutoMask` setting.
+   `InUseAutoMask` always follows the `useAutoMask` setting; when both a mask and the automask
+   apply, `maskBlendMode` decides how they combine (default: the control mask takes precedence).
 
 5. **UI** — `UiInspector::materialDlssNr()` (`src/ui_inspector.cpp`) renders four `SliderFloat`
    controls (Intensity / Local Tone / Local Structure / Global Tone) via

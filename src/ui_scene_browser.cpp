@@ -225,9 +225,12 @@ void UiSceneBrowser::render(bool* show, bool isBusy)
       if(ImGui::CollapsingHeader("Material Variants"))
       {
         ImGui::PushID("Variants");
+        // No variant: each primitive keeps its own default material
+        if(ImGui::Selectable("(none)##noVariant", m_scene->getCurrentVariant() == -1))
+          m_scene->setCurrentVariant(-1);
         for(size_t i = 0; i < m_scene->getVariants().size(); i++)
         {
-          if(ImGui::Selectable(m_scene->getVariants()[i].c_str(), m_scene->getCurrentVariant() == i))
+          if(ImGui::Selectable(m_scene->getVariants()[i].c_str(), m_scene->getCurrentVariant() == int(i)))
             m_scene->setCurrentVariant(int(i));  // Marks dirty in Scene
         }
         ImGui::PopID();

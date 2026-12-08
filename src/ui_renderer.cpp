@@ -1179,6 +1179,37 @@ void GltfRenderer::renderUI()
     ImGui::EndPopup();
   }
 
+  // Save would turn a 2.0 scene into a 2.1 file: say so, and let the user back out.
+  if(m_pendingVersionSave.openPopup)
+  {
+    ImGui::OpenPopup("SaveAsGltf21");
+    m_pendingVersionSave.openPopup = false;
+  }
+  if(ImGui::BeginPopupModal("SaveAsGltf21", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+  {
+    const bool upgrade = m_pendingVersionSave.change.to != "2.0";
+    if(upgrade)
+      ImGui::Text("This scene uses glTF %s content (%s).", m_pendingVersionSave.change.to.c_str(),
+                  m_pendingVersionSave.change.feature.c_str());
+    else
+      ImGui::Text("This scene no longer uses any glTF %s content.", m_pendingVersionSave.change.from.c_str());
+    ImGui::Text("It will be saved as glTF %s instead of %s.", m_pendingVersionSave.change.to.c_str(),
+                m_pendingVersionSave.change.from.c_str());
+    if(upgrade)
+      ImGui::TextDisabled("Readers and validators that only know glTF 2.0 may not open the file.");
+    ImGui::Separator();
+    const std::string saveLabel = "Save as " + m_pendingVersionSave.change.to + "###confirmSaveVersion";
+    if(ImGui::Button(saveLabel.c_str(), ImVec2(120, 0)))
+    {
+      save(m_pendingVersionSave.filename, m_pendingVersionSave.selfContained);
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if(ImGui::Button(ICON_MS_CANCEL " Cancel###cancelSave21", ImVec2(120, 0)))
+      ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+  }
+
   // Windows > Reset All to Default: not undoable, so confirm before discarding the user's tuning.
   if(m_openResetAllPopupNextFrame)
   {
@@ -1906,7 +1937,7 @@ void GltfRenderer::renderMenu()
   };
 
   auto getSaveImage = [this, &saveFileDialog]() {
-    return saveFileDialog("Save Image", "Image Files|*.png;*.jpg;*.hdr|PNG Files|*.png|JPG Files|*.jpg|HDR Files|*.hdr",
+    return saveFileDialog("Save Image", "Image Files|*.png;*.jpg;*.webp;*.hdr|PNG Files|*.png|JPG Files|*.jpg|WebP Files|*.webp|HDR Files|*.hdr",
                           m_imageSaveFilename, &m_imageSaveFilename);
   };
 
@@ -1967,7 +1998,7 @@ void GltfRenderer::renderMenu()
     // Otherwise (no path yet, or a non-glTF source like .obj/.scene.json) fall back to "Save As".
     const std::filesystem::path& currentFilename = m_resources.getScene()->getFilename();
     if(!currentFilename.empty() && isGltfExt(currentFilename))
-      save(currentFilename);
+      requestSave(currentFilename);
     else
       req.saveAsFile = true;
   }
@@ -1985,7 +2016,7 @@ void GltfRenderer::renderMenu()
   {
     std::filesystem::path filename = saveFileDialog("Save glTF", kGltfFilter, getSceneDefaultFilename());
     if(!filename.empty())
-      save(filename);
+      requestSave(filename);
   }
 
   if(req.saveSelfContainedAsFile && validScene)
@@ -1993,7 +2024,7 @@ void GltfRenderer::renderMenu()
     // glTF 2.1: write a portable copy with external assets baked inline (no external references).
     std::filesystem::path filename = saveFileDialog("Save Self-Contained glTF", kGltfFilter, getSceneDefaultFilename());
     if(!filename.empty())
-      save(filename, /*selfContained=*/true);
+      requestSave(filename, /*selfContained=*/true);
   }
 
   if(req.saveScreenFile)
@@ -2008,10 +2039,8 @@ void GltfRenderer::renderMenu()
   if(req.saveImageFile)
   {
     std::filesystem::path filename = getSaveImage();
-    if(!filename.empty())
-    {
-      saveViewportImage(filename);
-    }
+    if(!filename.empty() && saveViewportImage(filename) != VK_SUCCESS)
+      notify("Could not save image: " + nvutils::utf8FromPath(filename), true);
   }
 
   if(req.compactScene && validScene)

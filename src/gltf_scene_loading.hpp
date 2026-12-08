@@ -23,6 +23,7 @@
 // resolver (gltf_scene_external_assets.cpp). Internal to the scene; not a public API.
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -39,16 +40,20 @@ struct AliasContext
   const std::vector<tinygltf::File>*      ownerFiles = nullptr;  // files[] that FileAlias::file indexes into
   std::filesystem::path                   ownerBaseDir;          // resolves the aliased target's URI
   std::filesystem::path                   childBaseDir;          // base dir of the file being loaded
+  // Bytes of the files[] entries that the owner stores itself (a bufferView or a data: URI), by index.
+  const std::map<int, std::vector<unsigned char>>* targetBytes = nullptr;
 };
 
 // Load a .gltf or .glb with the scene's tinygltf settings (no external file limit, image bytes kept
 // encoded), refusing glTF versions this renderer cannot read. On failure, outError/outWarn are set
-// for the caller to log.
-bool loadGltfFile(const std::filesystem::path& filename,
-                  tinygltf::Model&             model,
-                  std::string*                 outError,
-                  std::string*                 outWarn,
-                  const AliasContext*          aliasCtx = nullptr);
+// for the caller to log. With `memory`, the file's bytes are those, not read from `filename`, which still
+// names its folder (relative URIs resolve from it) and type (.gltf or .glb): a file embedded in another.
+bool loadGltfFile(const std::filesystem::path&      filename,
+                  tinygltf::Model&                  model,
+                  std::string*                      outError,
+                  std::string*                      outWarn,
+                  const AliasContext*               aliasCtx = nullptr,
+                  const std::vector<unsigned char>* memory   = nullptr);
 
 // Rewrite the relative image URIs of `child`, loaded from `childDir`, so they resolve from `ownerDir`.
 void rebaseImageUris(tinygltf::Model& child, const std::filesystem::path& childDir, const std::filesystem::path& ownerDir);

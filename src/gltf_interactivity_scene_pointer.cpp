@@ -226,7 +226,7 @@ std::optional<InteractivityValue> ScenePointerResolver::get(const std::string& c
         return std::nullopt;
       return InteractivityValue(static_cast<float>(node.weights[weightPos]));
     }
-    if(sub == "/extensions/KHR_node_visibility/visible")
+    if(sub == "/visible" || sub == "/extensions/KHR_node_visibility/visible")
       return InteractivityValue(tinygltf::utils::getNodeVisibility(node).visible);
     return std::nullopt;
   }
@@ -252,6 +252,8 @@ std::optional<InteractivityValue> ScenePointerResolver::get(const std::string& c
       const auto& e = mat.emissiveFactor;
       return InteractivityValue(glm::vec3(static_cast<float>(e[0]), static_cast<float>(e[1]), static_cast<float>(e[2])));
     }
+    if(sub == "/emissiveStrength" || sub == "/extensions/KHR_materials_emissive_strength/emissiveStrength")
+      return InteractivityValue(static_cast<float>(mat.emissiveStrength));
     if(sub == "/alphaCutoff")
       return InteractivityValue(static_cast<float>(mat.alphaCutoff));
     if(sub == "/doubleSided")

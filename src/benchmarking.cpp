@@ -165,7 +165,7 @@ void BenchmarkController::registerParameters(nvutils::ParameterRegistry* paramet
                                   m_callbacks.saveScreenshot(m_options.screenshotFilename);
                                 }
                               }},
-                         {".png", ".jpg", ".jpeg"}, &m_options.screenshotFilename);
+                         {".png", ".jpg", ".jpeg", ".webp"}, &m_options.screenshotFilename);
 
   parameterRegistry->add({.name = "uiScreenshot",
                           .help = "Capture the full window (ImGui panels + viewport) to file. Unlike --screenshot "

@@ -46,7 +46,7 @@ BENCHMARK_JSON {"schema":1,"type":"headless_summary",...}
 - A headless run whose `--scenefile` does not load exits with an error instead of saving a blank
   image, and so does `--frames 0` with no scene (an empty scene never reaches the cap). A run with a
   sequence script is exempt: the script may load the scene itself.
-- Animations don't play in headless mode unless `--animPlay 1` is given: an advancing animation resets the path tracer's accumulation every frame, leaving the output at about one sample per pixel. A scene with a `KHR_interactivity` behavior graph never autoplays, whatever `--animPlay` says.
+- Animations don't play in headless mode unless `--animPlay 1` is given: an advancing animation resets the path tracer's accumulation every frame, leaving the output at about one sample per pixel. A `KHR_interactivity` behavior graph follows the same switch: with `--animPlay 0` (the headless default) it is paused too, so its `onTick` nodes cannot keep moving the scene; `--animPlay 1` lets it run.
 - **wall_ms** — measured post-warmup render time. The first completed frame is excluded so one-time setup such as shader specialization is not charged to throughput.
 - **total_wall_ms** — full headless render-loop wall time, including warmup and any synchronous setup.
 - **ms_per_frame** — `wall_ms / measured_frames`.

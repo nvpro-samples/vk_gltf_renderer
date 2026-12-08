@@ -481,7 +481,9 @@ void Dlss::updateSizeNr(VkCommandBuffer cmd, VkExtent2D displaySize)
 
   // Create NR feature handle.
   NVSDK_NGX_DLSSNR_Create_Params createParams{displaySize.width, displaySize.height};
-  NVSDK_NGX_Result               result =
+  NVSDK_NGX_Parameter_SetUI(m_ngx.getNgxParams(), NVSDK_NGX_Parameter_DLSSNR_Hint_Render_Preset,
+                            static_cast<unsigned int>(m_nrSettings.renderPreset));
+  NVSDK_NGX_Result result =
       NGX_VULKAN_CREATE_DLSSNR_EXT1(m_ngx.getDevice(), cmd, 1, 1, &m_nrHandle, m_ngx.getNgxParams(), &createParams);
   if(NVSDK_NGX_FAILED(result))
   {
@@ -602,7 +604,10 @@ void Dlss::evaluateNr(VkCommandBuffer cmd)
   params.InLocalToneStrength      = m_nrSettings.localToneStrength;
   params.InLocalStructureStrength = m_nrSettings.localStructureStrength;
   params.InStyle                  = m_nrSettings.style;
-  params.InUseAutoMask            = (pMask != nullptr) ? 0 : (m_nrSettings.useAutoMask ? 1 : 0);
+  // The automask stays on even with a control mask bound; maskBlendMode decides how the two combine
+  // (None = the control mask takes precedence).
+  params.InUseAutoMask            = m_nrSettings.useAutoMask ? 1 : 0;
+  params.InMaskBlendMode          = static_cast<NVSDK_NGX_DLSSNR_Mask_Blend_Mode>(m_nrSettings.maskBlendMode);
   params.InSkinStructureStrength  = m_nrSettings.skinStructureStrength;
   params.InColorSubrectSize       = {m_nrSize.width, m_nrSize.height};
   params.InOutputSubrectSize      = {m_nrSize.width, m_nrSize.height};
@@ -742,20 +747,40 @@ bool Dlss::onUiNrSettings()
   sliderF("Intensity", m_nrSettings.intensity, 0.0f, 1.0f, "Overall NR effect strength (0 = off, 1 = full).");
   sliderF("Local Tone", m_nrSettings.localToneStrength, 0.0f, 1.0f, "Strength of local tone-mapping adjustments.");
   sliderF("Local Structure", m_nrSettings.localStructureStrength, 0.0f, 1.0f, "Strength of local structure enhancement.");
-  sliderF("Global Tone", m_nrSettings.globalToneStrength, 0.0f, 1.0f, "Strength of global tone-mapping adjustments.");
   sliderF("Skin Structure", m_nrSettings.skinStructureStrength, 0.0f, 1.0f, "Skin texture enhancement strength.");
 
-  static const char* kNrStyleLabels[] = {"Default", "A", "B", "C", "D", "E", "F", "G"};
-  int                nrStyle          = static_cast<int>(m_nrSettings.style);
-  nrStyle                             = std::clamp(nrStyle, 0, IM_ARRAYSIZE(kNrStyleLabels) - 1);
-  if(PE::Combo("Style", &nrStyle, kNrStyleLabels, IM_ARRAYSIZE(kNrStyleLabels), 0, "NR style preset."))
+  // Render preset: the documented model selector (DLSSNR.Hint.Render.Preset). Baked at feature creation,
+  // so a change recreates the feature. Indexed by NVSDK_NGX_DLSSNR_Hint_Render_Preset.
+  static const char* kNrPresetLabels[] = {"Default", "A", "B", "C", "D", "E", "F", "G"};
+  m_nrSettings.renderPreset = std::clamp(m_nrSettings.renderPreset, 0, int(IM_ARRAYSIZE(kNrPresetLabels)) - 1);
+  if(PE::Combo("Preset", &m_nrSettings.renderPreset, kNrPresetLabels, IM_ARRAYSIZE(kNrPresetLabels), 0,
+               "DLSS-NR network preset (DLSSNR.Hint.Render.Preset). Default lets the SDK choose; a letter pins a model."))
+  {
+    changed         = true;
+    m_nrForceReset  = true;
+    m_needsRecreate = true;
+  }
+
+  // Style: DLSSNR.Style has no documentation in the SDK (no enum, no range). Exposed raw so its values can
+  // be probed; it is NOT the preset above.
+  int nrStyle = static_cast<int>(m_nrSettings.style);
+  if(PE::SliderInt("Style (experimental)", &nrStyle, 0, 15, "%d", 0,
+                   "Raw DLSSNR.Style value. Undocumented in the SDK; its meaning is unconfirmed."))
   {
     m_nrSettings.style = static_cast<unsigned int>(nrStyle);
     changed            = true;
-    m_nrForceReset     = true;  // switching model preset warrants a history reset
+    m_nrForceReset     = true;
   }
 
   if(PE::Checkbox("Auto Mask", &m_nrSettings.useAutoMask, "Let NR automatically derive a per-pixel enhancement mask."))
+    changed = true;
+
+  // Indexed by NVSDK_NGX_DLSSNR_Mask_Blend_Mode.
+  static const char* kNrBlendLabels[] = {"None (control mask wins)", "Mean", "Min", "Max"};
+  m_nrSettings.maskBlendMode          = std::clamp(m_nrSettings.maskBlendMode, 0, int(IM_ARRAYSIZE(kNrBlendLabels)) - 1);
+  if(PE::Combo("Mask Blend", &m_nrSettings.maskBlendMode, kNrBlendLabels, IM_ARRAYSIZE(kNrBlendLabels), 0,
+               "How the per-material control mask (EXT_DLSS_NR) and the Auto Mask combine. Only has an effect "
+               "when Auto Mask is on and a control mask is bound (path tracer)."))
     changed = true;
   PE::end();
 

@@ -83,20 +83,16 @@ def quad_geometry(model: dict, size: float = 1.0, texcoords: bool = False) -> di
     return primitive
 
 
-def quad_mesh(model: dict, name: str, color, uid: str | None = None) -> int:
+def quad_mesh(model: dict, name: str, color) -> int:
     """Append a material + quad mesh. Returns the mesh index."""
     materials = model.setdefault("materials", [])
     material = {"name": f"{name}_material",
                 "pbrMetallicRoughness": {"baseColorFactor": list(color), "metallicFactor": 0.0}}
-    if uid:
-        material["uid"] = f"{uid}-material"
     materials.append(material)
 
     primitive = quad_geometry(model)
     primitive["material"] = len(materials) - 1
     mesh = {"name": name, "primitives": [primitive]}
-    if uid:
-        mesh["uid"] = uid
     model.setdefault("meshes", []).append(mesh)
     return len(model["meshes"]) - 1
 
@@ -142,10 +138,10 @@ def core_properties(out_dir: Path) -> None:
 
     Loading must keep them, and a save + reload must reproduce them unchanged."""
     m = new_model()
-    quad_mesh(m, "quad", (0.8, 0.3, 0.2, 1.0), uid="quad-mesh")
+    quad_mesh(m, "quad", (0.8, 0.3, 0.2, 1.0))
 
     # #38 thumbnail: an image referenced only by asset.thumbnail, not by any texture.
-    m["images"] = [{"name": "thumbnail", "uid": "thumbnail-image", "mimeType": "image/png",
+    m["images"] = [{"name": "thumbnail", "mimeType": "image/png",
                     "uri": data_uri("image/png", png_1x1((204, 77, 51, 255)))}]
     m["asset"]["thumbnail"] = 0
 
@@ -161,14 +157,63 @@ def core_properties(out_dir: Path) -> None:
 
     # #37 bounding volumes: a two-level BVH (root box encloses the child sphere).
     m["nodes"] = [
-        {"name": "root", "uid": "root-node", "children": [1],
+        {"name": "root", "children": [1],
          "boundingVolume": {"shape": 0, "translation": [0.5, 0.0, 0.0]}},
-        {"name": "quad", "uid": "quad-node", "mesh": 0, "translation": [0.5, 0.0, 0.0],
+        {"name": "quad", "mesh": 0, "translation": [0.5, 0.0, 0.0],
          "boundingVolume": {"shape": 1}},
     ]
-    m["scenes"] = [{"name": "scene", "uid": "main-scene", "nodes": [0]}]
+    m["scenes"] = [{"name": "scene", "nodes": [0]}]
+    # #2717 uniqueIds: UID -> JSON pointer, to a node and a material.
+    m["uniqueIds"] = {"rootNode": {"pointer": "/nodes/0"}, "quadMaterial": {"pointer": "/materials/0"}}
     m["scene"] = 0
     write(out_dir, "core_properties.gltf", m)
+
+
+def node_visibility(out_dir: Path) -> None:
+    """node.visible (Khronos MR 19): core property, legacy KHR_node_visibility, and the animated path.
+
+    PROVISIONAL(Khronos MR 19): node.visible is core in 2.1; the extension is converted on load.
+    Every file has two quad nodes; node 1 is the one hidden or animated."""
+    def two_quads(version: str) -> dict:
+        m = new_model(version)
+        quad_mesh(m, "quad", (0.8, 0.3, 0.2, 1.0))
+        m["nodes"] = [{"name": "shown", "mesh": 0}, {"name": "toggled", "mesh": 0, "translation": [2.0, 0.0, 0.0]}]
+        m["scenes"] = [{"nodes": [0, 1]}]
+        m["scene"] = 0
+        return m
+
+    core = two_quads("2.1")
+    core["nodes"][1]["visible"] = False
+    write(out_dir, "node_visibility/core.gltf", core)
+
+    legacy = two_quads("2.0")
+    legacy["extensionsUsed"] = ["KHR_node_visibility"]
+    legacy["nodes"][1]["extensions"] = {"KHR_node_visibility": {"visible": False}}
+    write(out_dir, "node_visibility/legacy.gltf", legacy)
+
+    # PROVISIONAL(Khronos MR 19): the extension takes precedence over core visible, so a 2.0 reader
+    # shows the same thing: extension true + core false is shown; extension false + core true is hidden.
+    override = two_quads("2.1")
+    override["extensionsUsed"] = ["KHR_node_visibility"]
+    override["nodes"][0].update({"visible": True, "extensions": {"KHR_node_visibility": {"visible": False}}})
+    override["nodes"][1].update({"visible": False, "extensions": {"KHR_node_visibility": {"visible": True}}})
+    write(out_dir, "node_visibility/override.gltf", override)
+
+    # Keys at t = 0, 1, 2: visible, hidden, visible (STEP, unsigned-byte booleans).
+    animated = two_quads("2.1")
+    payload = struct.pack("<3f", 0.0, 1.0, 2.0) + bytes([1, 0, 1, 0])  # times, values, pad to 4 bytes
+    animated["buffers"].append({"byteLength": len(payload), "uri": data_uri("application/octet-stream", payload)})
+    animated["bufferViews"] += [{"buffer": 1, "byteOffset": 0, "byteLength": 12},
+                                {"buffer": 1, "byteOffset": 12, "byteLength": 3}]
+    first = len(animated["bufferViews"]) - 2
+    animated["accessors"] += [
+        {"bufferView": first, "componentType": 5126, "count": 3, "type": "SCALAR", "min": [0.0], "max": [2.0]},
+        {"bufferView": first + 1, "componentType": 5121, "count": 3, "type": "SCALAR"},
+    ]
+    n = len(animated["accessors"])
+    animated["animations"] = [{"samplers": [{"input": n - 2, "output": n - 1, "interpolation": "STEP"}],
+                               "channels": [{"sampler": 0, "target": {"node": 1, "path": "visible"}}]}]
+    write(out_dir, "node_visibility/animated.gltf", animated)
 
 
 def external_assets(out_dir: Path) -> None:
@@ -899,6 +944,7 @@ def main() -> int:
     out_dir = Path(sys.argv[1]).resolve()
     print(f"Writing glTF 2.1 fixtures to {out_dir}")
     core_properties(out_dir)
+    node_visibility(out_dir)
     external_assets(out_dir)
     versions(out_dir)
     component_types(out_dir)

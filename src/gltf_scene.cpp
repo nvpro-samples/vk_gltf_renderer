@@ -26,8 +26,15 @@
 
 #include <algorithm>
 #include <execution>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <map>
 #include <set>
+#include <span>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -42,6 +49,7 @@
 
 #include "gltf_scene.hpp"
 #include "gltf_scene_animation.hpp"
+#include "gltf_interactivity_instance.hpp"
 #include "gltf_scene_editor.hpp"
 #include "gltf_scene_validator.hpp"
 #include "gltf_compact_model.hpp"
@@ -58,15 +66,34 @@
 
 using namespace nvvkgltf::detail;
 
+namespace {
+
+// A GLB version 2 file holds at most 4 GiB; what the JSON and headers need is kept out of the data.
+constexpr uint64_t kGlbV2MaxPayload = 0xFFFFFFFFull - (16ull << 20);
+
+// The container version (2 or 3) of the binary glTF `file`; 0 for anything else.
+int glbContainerVersion(const std::filesystem::path& file)
+{
+  std::ifstream in(file, std::ios::binary);
+  unsigned char header[8] = {};
+  if(!in.read(reinterpret_cast<char*>(header), sizeof(header)) || std::memcmp(header, "glTF", 4) != 0)
+    return 0;
+  const uint32_t version = header[4] | (header[5] << 8) | (header[6] << 16) | (uint32_t(header[7]) << 24);
+  return version == 2 || version == 3 ? static_cast<int>(version) : 0;
+}
+
+}  // namespace
+
 //--------------------------------------------------------------------------------------------------
 // Load .gltf or .glb into model using shared TinyGLTF config (no external file limit, image bytes stored raw).
 // Returns true on success. On failure, outError and outWarn are set for caller to log.
 //--------------------------------------------------------------------------------------------------
-bool nvvkgltf::detail::loadGltfFile(const std::filesystem::path& filename,
-                                    tinygltf::Model&             model,
-                                    std::string*                 outError,
-                                    std::string*                 outWarn,
-                                    const AliasContext*          aliasCtx)
+bool nvvkgltf::detail::loadGltfFile(const std::filesystem::path&      filename,
+                                    tinygltf::Model&                  model,
+                                    std::string*                      outError,
+                                    std::string*                      outWarn,
+                                    const AliasContext*               aliasCtx,
+                                    const std::vector<unsigned char>* memory)
 {
   const std::string  filenameUtf8 = nvutils::utf8FromPath(filename);
   tinygltf::TinyGLTF tcontext;
@@ -85,45 +112,136 @@ bool nvvkgltf::detail::loadGltfFile(const std::filesystem::path& filename,
       },
       nullptr);
 
+  // Points the images whose URI is aliased at what the alias names; set with the alias callbacks below.
+  std::function<void(tinygltf::Model&)> applyImageAliases;
+
   // glTF 2.1: apply this file's aliases by intercepting inner file reads (buffers/images). Any inner
   // URI matching an alias is served from the aliased entry in the owner's files[] table instead.
   if(aliasCtx != nullptr && aliasCtx->aliases != nullptr && !aliasCtx->aliases->empty() && aliasCtx->ownerFiles != nullptr)
   {
-    const AliasContext    ctx = *aliasCtx;  // capture by value into the callback
-    tinygltf::FsCallbacks fs{};
-    fs.FileExists         = &tinygltf::FileExists;
-    fs.ExpandFilePath     = &tinygltf::ExpandFilePath;
-    fs.WriteWholeFile     = &tinygltf::WriteWholeFile;
-    fs.GetFileSizeInBytes = &tinygltf::GetFileSizeInBytes;
-    fs.user_data          = nullptr;
-    fs.ReadWholeFile = [ctx](std::vector<unsigned char>* out, std::string* err, const std::string& filepath, void*) -> bool {
+    const AliasContext ctx = *aliasCtx;  // capture by value into the callbacks
+
+    // What the alias that `filepath` (a path in the child's folder) matches points at: the bytes of a
+    // file the owner stores itself, or else a file on disk. Neither if no alias matches.
+    struct Target
+    {
+      bool                              matched = false;
+      const std::vector<unsigned char>* bytes   = nullptr;
+      std::string                       path;
+    };
+    auto resolve = [ctx](const std::string& filepath) {
+      Target target;
+
       std::error_code ec;
       const std::filesystem::path rel = std::filesystem::relative(nvutils::pathFromUtf8(filepath), ctx.childBaseDir, ec);
-      const std::string innerUri = ec ? std::string{} : rel.generic_string();
-      if(!innerUri.empty())
+      if(ec || rel.empty())
+        return target;
+      const std::string innerUri = rel.generic_string();
+      for(const tinygltf::FileAlias& a : *ctx.aliases)
       {
-        for(const tinygltf::FileAlias& a : *ctx.aliases)
+        if(a.alias != innerUri || a.file < 0 || a.file >= static_cast<int>(ctx.ownerFiles->size()))
+          continue;
+        const tinygltf::File& file = (*ctx.ownerFiles)[a.file];
+        if(ctx.targetBytes != nullptr)
+          if(const std::map<int, std::vector<unsigned char>>::const_iterator it = ctx.targetBytes->find(a.file);
+             it != ctx.targetBytes->end())
+          {
+            target.matched = true;
+            target.bytes   = &it->second;
+            return target;
+          }
+        if(!file.uri.empty())
         {
-          if(a.alias != innerUri)
-            continue;
-          if(a.file < 0 || a.file >= static_cast<int>(ctx.ownerFiles->size()))
-            break;
-          const tinygltf::File& target = (*ctx.ownerFiles)[a.file];
-          if(target.uri.empty())  // bufferView / data-URI aliased targets are not yet supported
-            break;
-          const std::string           targetDecoded = tinygltf::utils::decodePathFromUri(target.uri);
-          const std::filesystem::path targetPath    = ctx.ownerBaseDir / nvutils::pathFromUtf8(targetDecoded);
-          return tinygltf::ReadWholeFile(out, err, nvutils::utf8FromPath(targetPath), nullptr);
+          target.matched = true;
+          target.path =
+              nvutils::utf8FromPath(ctx.ownerBaseDir / nvutils::pathFromUtf8(tinygltf::utils::decodePathFromUri(file.uri)));
         }
+        return target;
       }
-      return tinygltf::ReadWholeFile(out, err, filepath, nullptr);
+      return target;
+    };
+
+    tinygltf::FsCallbacks fs{};
+    fs.ExpandFilePath = &tinygltf::ExpandFilePath;
+    fs.WriteWholeFile = &tinygltf::WriteWholeFile;
+    fs.user_data      = nullptr;
+    // The file reads of a loader check that a file exists and how big it is before reading it, so all
+    // three answer for an aliased URI, which need not be a file of its own.
+    fs.FileExists = [resolve](const std::string& filepath, void*) -> bool {
+      const Target target = resolve(filepath);
+      if(target.bytes != nullptr)
+        return true;
+      return tinygltf::FileExists(target.matched ? target.path : filepath, nullptr);
+    };
+    fs.GetFileSizeInBytes = [resolve](size_t* size, std::string* err, const std::string& filepath, void*) -> bool {
+      const Target target = resolve(filepath);
+      if(target.bytes != nullptr)
+      {
+        *size = target.bytes->size();
+        return true;
+      }
+      return tinygltf::GetFileSizeInBytes(size, err, target.matched ? target.path : filepath, nullptr);
+    };
+    fs.ReadWholeFile = [resolve](std::vector<unsigned char>* out, std::string* err, const std::string& filepath, void*) -> bool {
+      const Target target = resolve(filepath);
+      if(target.bytes != nullptr)
+      {
+        *out = *target.bytes;
+        return true;
+      }
+      return tinygltf::ReadWholeFile(out, err, target.matched ? target.path : filepath, nullptr);
     };
     tcontext.SetFsCallbacks(fs, nullptr);
+
+    // Images are not read by tinygltf (TINYGLTF_NO_EXTERNAL_IMAGE: the scene uploads them from their URI),
+    // so the file reads above never see them. An aliased image takes the bytes of an embedded target, which
+    // leaves it without a URI, so it is never mistaken for a file of that name on disk; a target on disk
+    // becomes the image's URI.
+    applyImageAliases = [resolve, ctx](tinygltf::Model& loaded) {
+      for(size_t i = 0; i < loaded.images.size(); i++)
+      {
+        tinygltf::Image& image = loaded.images[i];
+        if(image.uri.empty() || image.bufferView >= 0 || image.uri.rfind("data:", 0) == 0)
+          continue;
+        const std::string decoded = tinygltf::utils::decodePathFromUri(image.uri);
+        const Target      target  = resolve(nvutils::utf8FromPath(ctx.childBaseDir / nvutils::pathFromUtf8(decoded)));
+        if(target.bytes != nullptr)
+        {
+          image.image.assign(target.bytes->begin(), target.bytes->end());
+          image.as_is = true;
+          image.uri.clear();
+        }
+        else if(target.matched)
+        {
+          std::error_code             ec;
+          const std::filesystem::path path = nvutils::pathFromUtf8(target.path);
+          image.uri = tinygltf::utils::encodePathAsUri(nvutils::utf8FromPath(path.lexically_normal()));
+        }
+      }
+    };
   }
 
   const std::string ext    = nvutils::utf8FromPath(filename.extension());
   bool              result = false;
-  if(ext == ".gltf")
+  if(memory != nullptr)  // a file stored in another one: its folder is the base of its relative URIs
+  {
+    const std::string    baseDir = nvutils::utf8FromPath(filename.parent_path());
+    const unsigned char* data    = memory->empty() ? nullptr : memory->data();
+    if(data == nullptr)
+      error = "embedded file is empty";
+    else if(ext == ".gltf")
+    {
+      // tinygltf reads a JSON text through a 32-bit length; refuse one it would cut short.
+      if(memory->size() > std::numeric_limits<unsigned int>::max())
+        error = "embedded .gltf is larger than 4 GiB";
+      else
+        result = tcontext.LoadASCIIFromString(&model, &error, &warn, reinterpret_cast<const char*>(data),
+                                              static_cast<unsigned int>(memory->size()), baseDir);
+    }
+    else if(ext == ".glb")  // the full byte count: a GLB version 3 can exceed 4 GiB
+      result = tcontext.LoadBinaryFromMemory(&model, &error, &warn, data, memory->size(), baseDir);
+  }
+  else if(ext == ".gltf")
   {
     result = tcontext.LoadASCIIFromFile(&model, &error, &warn, filenameUtf8);
   }
@@ -131,6 +249,9 @@ bool nvvkgltf::detail::loadGltfFile(const std::filesystem::path& filename,
   {
     result = tcontext.LoadBinaryFromFile(&model, &error, &warn, filenameUtf8);
   }
+
+  if(result && applyImageAliases)
+    applyImageAliases(model);
 
   // Refuse versions we cannot read (another major version, or a minVersion above what we support).
   // A newer minor version loads: its unknown features are ignored, as the spec requires.
@@ -144,6 +265,13 @@ bool nvvkgltf::detail::loadGltfFile(const std::filesystem::path& filename,
   {
     LOGW("%s: glTF %s is newer than %s; features this renderer does not know are ignored and lost on save\n",
          filenameUtf8.c_str(), model.asset.version.c_str(), nvvkgltf::kMaxSupportedGltfVersion.toString().c_str());
+  }
+
+  if(result)
+  {
+    tinygltf::utils::promoteNodeVisibility(model);
+    tinygltf::utils::promoteEmissiveStrength(model);
+    tinygltf::utils::promoteAnimationPointers(model);
   }
 
   if(outError)
@@ -213,6 +341,11 @@ std::string primitiveGeometryError(const tinygltf::Model& model, const tinygltf:
   if(!tinygltf::utils::canReadAccessor<glm::vec3>(positions))
     return "POSITION has unsupported component type " + std::to_string(positions.componentType);
 
+  // Both renderers draw triangles only. Strips and fans are converted to lists on load
+  // (convertStripsAndFans); points and lines have no surface to trace or shade.
+  if(primitive.mode >= TINYGLTF_MODE_POINTS && primitive.mode <= TINYGLTF_MODE_LINE_STRIP)
+    return "points and lines (mode " + std::to_string(primitive.mode) + ") are not rendered";
+
   if(primitive.indices >= 0)
   {
     if(!validAccessor(primitive.indices))
@@ -227,6 +360,80 @@ std::string primitiveGeometryError(const tinygltf::Model& model, const tinygltf:
       return "indices have unsupported component type " + std::to_string(indices.componentType);
   }
   return {};
+}
+
+// Rewrites every triangle strip and triangle fan primitive as a triangle list, keeping the winding
+// glTF defines (a strip flips every second triangle; a fan pivots on its first vertex). The renderers
+// read every primitive as a list, so a strip or fan left alone would draw as scrambled triangles.
+// Primitives that share an index accessor share the converted one. Run before the primitive key map
+// is built, so the keys, the tangent generator and the GPU upload all see the list.
+void convertStripsAndFans(tinygltf::Model& model)
+{
+  using ConvertedMap = std::map<std::tuple<int, int, size_t>, int>;
+  ConvertedMap converted;  // (indices accessor, mode, vertex count) -> list accessor
+  for(size_t meshIndex = 0; meshIndex < model.meshes.size(); ++meshIndex)
+  {
+    tinygltf::Mesh& mesh = model.meshes[meshIndex];
+    for(size_t primIndex = 0; primIndex < mesh.primitives.size(); ++primIndex)
+    {
+      tinygltf::Primitive& primitive = mesh.primitives[primIndex];
+      const bool           strip     = primitive.mode == TINYGLTF_MODE_TRIANGLE_STRIP;
+      if(!strip && primitive.mode != TINYGLTF_MODE_TRIANGLE_FAN)
+        continue;
+      // An unreadable primitive is skipped later with its own message; leave it alone.
+      if(!primitiveGeometryError(model, primitive).empty())
+        continue;
+
+      const size_t           vertexCount = tinygltf::utils::getVertexCount(model, primitive);
+      const auto             key         = std::make_tuple(primitive.indices, primitive.mode, vertexCount);
+      ConvertedMap::iterator found       = converted.find(key);
+      if(found == converted.end())
+      {
+        std::vector<uint32_t> storage;
+        std::vector<uint32_t> source;
+        if(primitive.indices >= 0)
+        {
+          const std::span<const uint32_t> data =
+              tinygltf::utils::getAccessorData(model, model.accessors[primitive.indices], &storage);
+          source.assign(data.begin(), data.end());
+        }
+        else
+        {
+          source.resize(vertexCount);
+          for(size_t i = 0; i < vertexCount; ++i)
+            source[i] = uint32_t(i);
+        }
+        if(source.size() < 3)
+          continue;  // no triangle either way
+
+        std::vector<uint32_t> list;
+        list.reserve((source.size() - 2) * 3);
+        for(size_t i = 0; i + 2 < source.size(); ++i)
+        {
+          if(strip)
+          {
+            list.push_back(source[i + (i & 1)]);
+            list.push_back(source[i + 1 - (i & 1)]);
+            list.push_back(source[i + 2]);
+          }
+          else
+          {
+            list.push_back(source[0]);
+            list.push_back(source[i + 1]);
+            list.push_back(source[i + 2]);
+          }
+        }
+        if(model.buffers.empty())
+          model.buffers.emplace_back();
+        const int accessor =
+            tinygltf::utils::appendAccessor(model, 0, list.data(), list.size() * sizeof(uint32_t),
+                                            TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT, TINYGLTF_TYPE_SCALAR, list.size());
+        found = converted.emplace(key, accessor).first;
+      }
+      primitive.indices = found->second;
+      primitive.mode    = TINYGLTF_MODE_TRIANGLES;
+    }
+  }
 }
 
 }  // namespace
@@ -485,6 +692,7 @@ bool nvvkgltf::Scene::load(const std::filesystem::path& filename)
   if(m_loadProgress)
     m_loadProgress->stage("Reading glTF");
   std::string error, warn;
+  m_loadedGlbVersion = glbContainerVersion(filename);
   if(!loadGltfFile(filename, m_model, &error, &warn))
   {
     if(error.empty())
@@ -511,7 +719,7 @@ bool nvvkgltf::Scene::load(const std::filesystem::path& filename)
   }
 
   m_currentScene   = m_model.defaultScene > -1 ? m_model.defaultScene : 0;
-  m_currentVariant = 0;
+  m_currentVariant = -1;  // No variant selected: every primitive keeps its own material (KHR_materials_variants)
   if(m_animation)
     m_animation->resetPointer();
 
@@ -528,6 +736,7 @@ bool nvvkgltf::Scene::load(const std::filesystem::path& filename)
 
   if(m_loadProgress)
     m_loadProgress->stage("Building scene graph");
+  assignDefaultMaterial();
   parseScene();
 
   m_validSceneParsed = !m_model.nodes.empty();
@@ -535,6 +744,28 @@ bool nvvkgltf::Scene::load(const std::filesystem::path& filename)
   resolveImageURIs();
 
   return m_validSceneParsed;
+}
+
+// The filter / stride combinations the meshopt filters accept (EXT_meshopt_compression): triangles and
+// indices carry no filter; octahedral and color work on 4 or 8 byte elements, quaternion on 8, exponential
+// on any multiple of 4. The decode filters trust the stride, so it is checked before decoding.
+static bool isValidMeshoptFilter(const KHR_meshopt_compression& mcomp)
+{
+  using C = KHR_meshopt_compression;
+  switch(mcomp.compressionFilter)
+  {
+    case C::MESHOPT_COMPRESSION_FILTER_NONE:
+      return true;
+    case C::MESHOPT_COMPRESSION_FILTER_OCTAHEDRAL:
+    case C::MESHOPT_COMPRESSION_FILTER_COLOR:
+      return mcomp.compressionMode == C::MESHOPT_COMPRESSION_MODE_ATTRIBUTES && (mcomp.byteStride == 4 || mcomp.byteStride == 8);
+    case C::MESHOPT_COMPRESSION_FILTER_QUATERNION:
+      return mcomp.compressionMode == C::MESHOPT_COMPRESSION_MODE_ATTRIBUTES && mcomp.byteStride == 8;
+    case C::MESHOPT_COMPRESSION_FILTER_EXPONENTIAL:
+      return mcomp.compressionMode == C::MESHOPT_COMPRESSION_MODE_ATTRIBUTES && mcomp.byteStride % 4 == 0;
+    default:
+      return false;
+  }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -585,6 +816,12 @@ bool nvvkgltf::detail::decompressMeshopt(tinygltf::Model& model)
       unsigned char*    result       = &resultBuffer.data[bufferView.byteOffset];
       assert(bufferView.byteOffset + bufferView.byteLength <= resultBuffer.data.size());
 
+      if(!isValidMeshoptFilter(mcomp))
+      {
+        LOGW("meshopt_compression: invalid filter or byteStride for this compression mode\n");
+        return false;
+      }
+
       int  rc   = -1;
       bool warn = false;
 
@@ -633,6 +870,10 @@ bool nvvkgltf::detail::decompressMeshopt(tinygltf::Model& model)
 
         case KHR_meshopt_compression::MESHOPT_COMPRESSION_FILTER_EXPONENTIAL:
           meshopt_decodeFilterExp(result, mcomp.count, mcomp.byteStride);
+          break;
+
+        case KHR_meshopt_compression::MESHOPT_COMPRESSION_FILTER_COLOR:
+          meshopt_decodeFilterColor(result, mcomp.count, mcomp.byteStride);
           break;
 
         default:
@@ -726,9 +967,99 @@ static void makeBufferUrisUnique(tinygltf::Model& model)
 }
 
 //--------------------------------------------------------------------------------------------------
+// Make `model` fit a GLB: buffer 0 becomes the BIN chunk (its bytes are already in memory, so the
+// uri of a loaded .gltf buffer is dropped) and every image whose encoded bytes are known -- held in
+// memory, or in a file the search paths find -- moves into a bufferView appended to that buffer.
+// The spec forbids image uris other than a bufferView in a GLB (validator: URI_GLB). Images that
+// cannot be read are left as they are.
+//
+static void packGlbPayload(tinygltf::Model& model, const std::vector<std::filesystem::path>& searchPaths)
+{
+  namespace fs = std::filesystem;
+
+  if(!model.buffers.empty())
+    model.buffers[0].uri.clear();
+
+  // KTX2 only: the full 12-byte identifier. A KTX1 file is not a glTF image format, so it keeps its uri.
+  static constexpr unsigned char kKtx2Identifier[12] = {0xAB, 'K',  'T',  'X',  ' ',  '2',
+                                                        '0',  0xBB, '\r', '\n', 0x1A, '\n'};
+
+  auto mimeFromBytes = [](const std::vector<unsigned char>& bytes) -> std::string {
+    if(bytes.size() >= 4 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G')
+      return "image/png";
+    if(bytes.size() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+      return "image/jpeg";
+    if(bytes.size() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' && bytes[8] == 'W'
+       && bytes[9] == 'E')
+      return "image/webp";
+    if(bytes.size() >= 4 && bytes[0] == 'D' && bytes[1] == 'D' && bytes[2] == 'S' && bytes[3] == ' ')
+      return "image/vnd-ms.dds";
+    if(bytes.size() >= sizeof(kKtx2Identifier) && std::memcmp(bytes.data(), kKtx2Identifier, sizeof(kKtx2Identifier)) == 0)
+      return "image/ktx2";
+    return {};
+  };
+
+  auto alignBin = [&model]() {
+    std::vector<unsigned char>& data = model.buffers[0].data;
+    while(data.size() % 4 != 0)
+      data.push_back(0);
+  };
+
+  for(size_t i = 0; i < model.images.size(); i++)
+  {
+    tinygltf::Image& image = model.images[i];
+    if(image.bufferView >= 0)
+      continue;
+
+    std::vector<unsigned char> bytes;
+    if(image.as_is && !image.image.empty())
+      bytes = image.image;  // encoded bytes of a data: URI image
+    else if(!image.uri.empty() && image.uri.rfind("data:", 0) != 0)
+    {
+      const fs::path found =
+          nvutils::findFile(nvutils::pathFromUtf8(tinygltf::utils::decodePathFromUri(image.uri)), searchPaths, false);
+      std::ifstream file(found, std::ios::binary);
+      if(found.empty() || !file)
+      {
+        LOGW("GLB: image %zu (%s) was not found; its uri stays in the file\n", i, image.uri.c_str());
+        continue;
+      }
+      bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    if(bytes.empty())
+      continue;
+
+    const std::string mime = mimeFromBytes(bytes);
+    if(mime.empty())
+    {
+      LOGW("GLB: image %zu (%s) is not PNG, JPEG, WebP, DDS or KTX2; its uri stays in the file\n", i, image.uri.c_str());
+      continue;
+    }
+
+    if(model.buffers.empty())
+      model.buffers.emplace_back();  // only when there is something to put in it: a buffer needs byteLength >= 1
+    alignBin();
+    tinygltf::BufferView view;
+    view.buffer     = 0;
+    view.byteOffset = model.buffers[0].data.size();
+    view.byteLength = bytes.size();
+    model.buffers[0].data.insert(model.buffers[0].data.end(), bytes.begin(), bytes.end());
+    model.bufferViews.push_back(view);
+
+    image.bufferView = int(model.bufferViews.size() - 1);
+    image.mimeType   = mime;
+    image.uri.clear();
+    image.image.clear();
+    image.as_is = false;
+  }
+  if(!model.buffers.empty())
+    alignBin();
+}
+
+//--------------------------------------------------------------------------------------------------
 // Save scene to glTF/GLB file with validation
 //
-bool nvvkgltf::Scene::save(const std::filesystem::path& filename, bool selfContained)
+bool nvvkgltf::Scene::save(const std::filesystem::path& filename, bool selfContained, SaveVersionChange* askBeforeChangingVersion)
 {
   namespace fs = std::filesystem;
 
@@ -752,21 +1083,39 @@ bool nvvkgltf::Scene::save(const std::filesystem::path& filename, bool selfConta
   //     reference, producing a portable file that can be shared without the referenced assets.
   // Everything below (image copy, generator tag, extension reconciliation, serialization) then
   // operates on `outModel`.
+  // A .glb is written from a copy too: its images move into the BIN chunk and buffer 0 loses its
+  // uri, which must not change the live scene.
   tinygltf::Model  transformedModel;
   tinygltf::Model* outModelPtr = &m_model;
-  if(!m_referencedAssets.empty())
+  const bool       glbSave     = nvutils::extensionMatches(filename, ".glb");
+  if(!m_referencedAssets.empty() || glbSave)
   {
     transformedModel = m_model;
-    if(selfContained)
+    if(!m_referencedAssets.empty())
     {
-      materializeInstanceSets(transformedModel);  // placed content drawn without nodes: one plain node per entry
-      nvvkgltf::flattenExternalAssets(transformedModel);
+      if(selfContained)
+      {
+        materializeInstanceSets(transformedModel);  // placed content drawn without nodes: one plain node per entry
+        nvvkgltf::flattenExternalAssets(transformedModel);
+      }
+      else
+        nvvkgltf::removeExternalAssetContent(transformedModel);
     }
-    else
-      nvvkgltf::removeExternalAssetContent(transformedModel);
     outModelPtr = &transformedModel;
   }
   tinygltf::Model& outModel = *outModelPtr;
+
+  // The version the content needs: "2.1" only when a 2.1 feature is used, so everything else stays
+  // loadable by 2.0-only clients. The feature scan walks the whole model, so it runs once; it only
+  // reads content, which the later passes do not change. It runs before any file is touched so a
+  // caller can ask the user first.
+  const std::string feature      = nvvkgltf::findGltf21Feature(outModel);
+  const std::string savedVersion = nvvkgltf::gltfVersionForSave(outModel, feature);
+  if(askBeforeChangingVersion != nullptr && savedVersion != outModel.asset.version)
+  {
+    *askBeforeChangingVersion = {outModel.asset.version, savedVersion, feature};
+    return false;
+  }
 
   std::filesystem::path saveFilename = filename;
 
@@ -883,27 +1232,81 @@ bool nvvkgltf::Scene::save(const std::filesystem::path& filename, bool selfConta
   if(m_preSaveHook)
     m_preSaveHook(outModel, filename);
 
+  // A 2.1 file writes the properties Khronos MR 19 promoted instead of their extensions.
+  if(savedVersion == "2.1")
+    tinygltf::utils::demotePromotedExtensions(outModel);
+
   // Reconcile top-level extensionsUsed / extensionsRequired with what the model actually
   // contains, so the written asset complies with the glTF 2.0 "Specifying Extensions" rules
   // (tinygltf writes these arrays verbatim). This prunes stale entries left by edits/merges
   // and adds any extension that became used since load.
   tinygltf::utils::syncExtensionsUsed(outModel);
 
-  // Declare the version the content needs: "2.1" only when a 2.1 feature is used, so everything else
-  // stays loadable by 2.0-only clients. Overrides whatever was loaded (a newer minor version's
-  // unknown content was dropped on load, so we must not claim it).
-  const std::string savedVersion = nvvkgltf::gltfVersionForSave(outModel);
   if(savedVersion != outModel.asset.version)
   {
-    const std::string feature = nvvkgltf::findGltf21Feature(outModel);
-    LOGI("%sSaving as glTF %s (was %s)%s\n", st.indent().c_str(), savedVersion.c_str(), outModel.asset.version.c_str(),
-         feature.empty() ? "" : (", uses " + feature).c_str());
+    // Promoting is a visible event: 2.0-only readers and validators do not know 2.1 content.
+    LOGW("%sSaving as glTF %s (was %s)%s; readers that only know glTF 2.0 may not open it\n", st.indent().c_str(),
+         savedVersion.c_str(), outModel.asset.version.c_str(), feature.empty() ? "" : (", uses " + feature).c_str());
   }
+  // Overrides whatever was loaded: a newer minor version's unknown content was dropped on load, so
+  // we must not claim it.
   outModel.asset.version = savedVersion;
   // PROVISIONAL(Khronos MR 16): multiple scenes are deprecated, and 2.1 assets should have one. It
   // is a "should", so keep every scene rather than drop the user's data; just say so.
   if(savedVersion == "2.1" && outModel.scenes.size() > 1)
     LOGW("%sglTF 2.1 assets should have a single scene; keeping all %zu\n", st.indent().c_str(), outModel.scenes.size());
+
+  // A GLB holds its data in the BIN chunk: no uri on buffer 0, and images as bufferViews.
+  if(saveBinary)
+    packGlbPayload(outModel, getImageSearchPaths());
+
+  // The container version of a .glb: the one it was loaded as, or 3 once the data no longer fits
+  // version 2, unless the caller picked one. Decided here, on the model as it will be written (after the
+  // pre-save hook), counting the buffers and the images the writer embeds. A scene that does not fit
+  // version 2 is not saved as one: its lengths would not be written correctly.
+  int glbVersion = 2;
+  if(saveBinary)
+  {
+    if(m_saveGlbVersion != 0 && m_saveGlbVersion != 2 && m_saveGlbVersion != 3)
+    {
+      LOGE("%sScene::save(): GLB version %d is not supported; use 0 (auto), 2 or 3\n", st.indent().c_str(), m_saveGlbVersion);
+      return false;
+    }
+    uint64_t payload = 0;
+    for(size_t i = 0; i < outModel.buffers.size(); i++)
+      payload += outModel.buffers[i].data.size();
+    // The writer embeds every image as a base64 data: URI in the JSON, which is 4/3 of its bytes. An image
+    // stored in a bufferView is already in its buffer.
+    for(size_t i = 0; i < outModel.images.size(); i++)
+    {
+      const tinygltf::Image& image = outModel.images[i];
+      if(image.bufferView >= 0)
+        continue;
+      uint64_t bytes = image.image.size();
+      if(bytes == 0 && image.uri.rfind("data:", 0) == 0)
+      {
+        payload += image.uri.size();  // written back as it is
+        continue;
+      }
+      if(bytes == 0 && !image.uri.empty())
+      {
+        const fs::path  found = nvutils::findFile(nvutils::pathFromUtf8(tinygltf::utils::decodePathFromUri(image.uri)),
+                                                  getImageSearchPaths(), false);
+        std::error_code sizeEc;
+        const uintmax_t size = found.empty() ? 0 : fs::file_size(found, sizeEc);
+        bytes                = sizeEc ? 0 : size;
+      }
+      payload += (bytes + 2) / 3 * 4;
+    }
+    const bool fitsVersion2 = payload < kGlbV2MaxPayload;
+    glbVersion = m_saveGlbVersion != 0 ? m_saveGlbVersion : (m_loadedGlbVersion == 3 || !fitsVersion2) ? 3 : 2;
+    if(glbVersion == 2 && !fitsVersion2)
+    {
+      LOGE("%sScene::save(): %.2f GiB of data do not fit a GLB version 2 file (4 GiB); use version 3\n",
+           st.indent().c_str(), double(payload) / double(1ull << 30));
+      return false;
+    }
+  }
 
   // Save the glTF file
   tinygltf::TinyGLTF tcontext;
@@ -921,13 +1324,21 @@ bool nvvkgltf::Scene::save(const std::filesystem::path& filename, bool selfConta
           return true;
         }
         const bool fromDataUri = image->uri.empty() && image->as_is;
+        // Encoded bytes with no URI (a data: URI image, or an aliased embedded file) are written as a
+        // data: URI whose media type tinygltf takes from the bytes (PNG, JPEG, BMP, GIF, WebP, else octet-stream).
         return tinygltf::WriteImageData(basepath, imageFilename, image, embedImages || fromDataUri, fsCb, uriCb, outUri, userData);
       },
       nullptr);
   const std::string saveFilenameUtf8 = nvutils::utf8FromPath(saveFilename);
-  bool result = tcontext.WriteGltfSceneToFile(&outModel, saveFilenameUtf8, saveBinary, saveBinary, true, saveBinary);
+  bool              result =
+      tcontext.WriteGltfSceneToFile(&outModel, saveFilenameUtf8, saveBinary, saveBinary, true, saveBinary, glbVersion == 3);
   if(result)
-    LOGI("%sSaved: %s\n", st.indent().c_str(), saveFilenameUtf8.c_str());
+  {
+    LOGI("%sSaved: %s%s\n", st.indent().c_str(), saveFilenameUtf8.c_str(),
+         saveBinary ? (glbVersion == 3 ? " (GLB version 3)" : " (GLB version 2)") : "");
+    if(saveBinary)
+      m_loadedGlbVersion = glbVersion;  // a .gltf save leaves it: it says which version this scene came as
+  }
   else
     LOGE("%sScene::save(): Failed to write: %s\n", st.indent().c_str(), saveFilenameUtf8.c_str());
 
@@ -1000,6 +1411,7 @@ void nvvkgltf::Scene::takeModel(tinygltf::Model&& model, const std::filesystem::
   m_instanceSets.clear();
   if(m_animation)
     m_animation->resetPointer();
+  assignDefaultMaterial();
   parseScene();
 }
 
@@ -1057,6 +1469,7 @@ int nvvkgltf::Scene::mergeScene(const std::filesystem::path& filename, std::opti
     return -1;
   }
 
+  assignDefaultMaterial();
   parseScene();
   m_validSceneParsed = !m_model.nodes.empty();
 
@@ -1508,6 +1921,7 @@ int nvvkgltf::Scene::referenceScene(const std::filesystem::path& filename)
   }
 
   resolveImageURIs();
+  assignDefaultMaterial();
   parseScene();
   m_validSceneParsed = !m_model.nodes.empty();
 
@@ -1531,6 +1945,32 @@ void nvvkgltf::Scene::setCurrentScene(int sceneID)
 // SCENE PARSING (PRIVATE)
 //--------------------------------------------------------------------------------------------------
 
+// A primitive without a material uses the glTF default material, which is not material 0 (an authored
+// one). When a model enters the scene, add that default (a default-constructed material) once, only if
+// a primitive needs it, and point those primitives at it so every later lookup sees a valid index.
+// Primitives created afterwards (editor, merge of an already-loaded model) always carry a material.
+void nvvkgltf::Scene::assignDefaultMaterial()
+{
+  int defaultMaterial = -1;
+  for(tinygltf::Mesh& mesh : m_model.meshes)
+  {
+    for(tinygltf::Primitive& primitive : mesh.primitives)
+    {
+      if(primitive.material >= 0)
+        continue;
+      if(defaultMaterial < 0)
+      {
+        defaultMaterial = static_cast<int>(m_model.materials.size());
+        m_model.materials.emplace_back();
+      }
+      primitive.material = defaultMaterial;
+    }
+  }
+  // There must be at least one material in the scene
+  if(m_model.materials.empty())
+    m_model.materials.emplace_back();
+}
+
 void nvvkgltf::Scene::parseScene()
 {
   // Ensure there are nodes in the glTF model and the current scene ID is valid
@@ -1549,6 +1989,8 @@ void nvvkgltf::Scene::parseScene()
   // Clear previous scene data and initialize scene elements
   clearParsedData();
   setSceneElementsDefaultNames();
+  // Strips and fans become triangle lists first: the tangents and the primitive keys below read lists.
+  convertStripsAndFans(m_model);
   // Create tangents from model meshes so primitive keys are stable (no render nodes yet).
   createMissingTangentsForModel();
 
@@ -1559,12 +2001,6 @@ void nvvkgltf::Scene::parseScene()
   // So we must never let primitive registration run only during traversal (visit order would vary).
   PrimitiveKeyMap primMap = buildPrimitiveKeyMap();
 
-
-  // There must be at least one material in the scene
-  if(m_model.materials.empty())
-  {
-    m_model.materials.emplace_back();
-  }
 
   // Collect all draw objects; RenderNode and RenderPrimitive
   // Also it will be used to compute the scene bounds for the camera

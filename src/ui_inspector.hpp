@@ -128,7 +128,7 @@ private:
   // "Used by nodes (N)": the nodes using an element as jump links. `placing` lists the nodes whose
   // instance set draws it (meshes only).
   void renderUsedBy(std::span<const int> nodes, std::span<const int> placing = {});
-  void renderNodeExtensions(int nodeIdx);  // KHR_node_visibility / selectability / hoverability (+ other exts)
+  void renderNodeExtensions(int nodeIdx);  // selectability / hoverability (+ other exts); visibility is core node.visible
   // One primitive's detail (mode, vertex/triangle counts, attribute->accessor list). Shared by the Mesh
   // inspector (per primitive) and the composite primitive/pick inspector. The material link is not part of
   // this block: callers that want it append their own row (the pick inspector has a full MATERIAL section).
@@ -138,6 +138,7 @@ private:
   // PROPERTY SECTIONS (reusable)
   //==================================================================================================
   void renderTransformSection(int nodeIdx);
+  void renderNodeVisible(int nodeIdx);  // core node.visible checkbox, above Transform
   void renderMaterialSection(int matIdx);
   void renderReferencedMaterialNote(int matIdx);  // glTF 2.1: a material of a referenced file
   void renderClickedPart(int nodeIdx);            // the placed part a viewport click on this node hit
@@ -192,7 +193,6 @@ private:
   bool materialClearcoat(tinygltf::Material& material);
   bool materialDiffuseTransmission(tinygltf::Material& material);
   bool materialDispersion(tinygltf::Material& material);
-  bool materialEmissiveStrength(tinygltf::Material& material);
   bool materialIor(tinygltf::Material& material);
   bool materialIridescence(tinygltf::Material& material);
   bool materialSheen(tinygltf::Material& material);

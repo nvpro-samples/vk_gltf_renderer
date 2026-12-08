@@ -60,10 +60,12 @@ set(TEST_SOURCES
     test_interactivity_hover_select.cpp
     # AnimationPointerSystem: partial texture-extension writes preserve sibling fields
     test_animation_pointer.cpp
+    # Primitive modes: strips and fans become triangle lists, points and lines are skipped
+    test_primitive_modes.cpp
     # glTF 2.1 conformance against the generated fixtures in gltf_2_1/
     test_gltf_2_1.cpp
-    # glTF 2.1 uid: copies, merge collisions, validator
-    test_uid.cpp
+    # EXT_meshopt_compression decoding, including the v1 COLOR filter
+    test_meshopt_decode.cpp
     # Image decoding (WebP path of the shared loader)
     test_image_loader.cpp
     # Phase 1 (env pipeline): CPU-only unit test for nvvk::buildEnvAliasmap (Vose)

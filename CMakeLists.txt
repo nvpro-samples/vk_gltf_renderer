@@ -68,6 +68,11 @@ option(USE_DEFAULT_SCENE      "Load a bundled default scene at startup."        
 option(BUILD_TESTING          "Build unit tests and benchmarks (GoogleTest + Google Benchmark)."      OFF)
 option(REQUIRE_NVML_MONITOR   "Fail configure if NVML support is unavailable in nvpro_core2."         OFF)
 
+# ---- Build performance -------------------------------------------------------------
+option(USE_PRECOMPILED_HEADERS "Precompile stable SDK headers for faster C++ builds." ${MSVC})
+option(USE_DRACO_UNITY_BUILD   "Batch Draco dependency sources for faster clean builds." ${MSVC})
+option(USE_UNITY_BUILD         "Batch application sources for clean builds (coarser incremental rebuilds)." ${MSVC})
+
 # ---- nvpro_core2 module toggles ----------------------------------------------------
 # These are read by nvpro_core2 during its own configure. We disable modules we
 # either don't need (nvgl) or replace with a local copy (nvvkgltf, nvvkglsl).
@@ -95,7 +100,7 @@ set(DLSS_VERSION       "310.9.16" CACHE STRING "DLSS SDK version to download (ig
 set(DLSS_ROOT_OVERRIDE ""         CACHE PATH   "Path to a local DLSS SDK; skips download when non-empty.")
 # Example local overrides — uncomment and re-configure to pick up a private drop:
 # set(DLSS_VERSION       "310.9.0" CACHE STRING "" FORCE)
-# set(DLSS_ROOT_OVERRIDE "${CMAKE_BINARY_DIR}/_deps/NVIDIA-NGX-DLSS-SDK-INTERNAL-v310.9.0-beta3" CACHE PATH "" FORCE)
+# set(DLSS_ROOT_OVERRIDE "${CMAKE_BINARY_DIR}/_deps/NVIDIA-NGX-DLSS-SDK-NDA-v310.9.16-rc2" CACHE PATH "" FORCE)
 
 # DLSS "develop" DLLs include the debug overlay (Ctrl-Alt-F12 toggles it,
 # Ctrl-Alt-F11 cycles views). NEVER ship these — local debugging only.
@@ -242,6 +247,34 @@ if(NOT NVPRO2_ENABLE_nvmcp)
 endif()
 
 add_executable(${PROJECT_NAME} ${EXE_SOURCES})
+if(USE_UNITY_BUILD)
+  set_target_properties(${PROJECT_NAME} PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 4)
+endif()
+# Local implementation/configuration macros must stay in their own translation units.
+set_source_files_properties(src/renderer.cpp src/tiny_stb_implementation.cpp src/dlss_wrapper.cpp
+  PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+# Keep frequently edited project headers out of the PCH so edits retain their
+# normal per-source dependencies. C sources (MikkTSpace) must not use a C++ PCH.
+if(USE_PRECOMPILED_HEADERS)
+  target_precompile_headers(${PROJECT_NAME} PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:<algorithm$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<filesystem$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<memory$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<string$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<unordered_map$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<vector$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<vulkan/vulkan_core.h$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<glm/glm.hpp$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<fmt/format.h$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<tinygltf/tiny_gltf.h$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<nvapp/application.hpp$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<nvvk/resource_allocator.hpp$<ANGLE-R>>"
+  )
+  # These TUs define implementation/configuration macros before SDK includes.
+  set_source_files_properties(src/renderer.cpp src/tiny_stb_implementation.cpp src/dlss_wrapper.cpp
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+endif()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
   nvpro2::nvapp
@@ -424,16 +457,33 @@ if(DLSS_AVAILABLE OR OPTIX_DENOISER_AVAILABLE OR OIDN_DENOISER_AVAILABLE)
 endif()
 
 # Compile all shaders to embedded headers (.h). Uncomment SPVS_VAR for .spv output.
-compile_slang(
-  "${SHADER_SLANG_FILES}"
-  "${CMAKE_BINARY_DIR}/${PROJECT_NAME}/_autogen"
-  HEADERS_VAR GENERATED_SHADER_HEADERS
-  # SPVS_VAR GENERATED_SHADER_SPIRV  # For debugging purpose
-  EXTRA_FLAGS ${SHADER_EXTRA_FLAGS}
-  DEBUG_LEVEL ${SHADER_DEBUG_LEVEL}
-  OPTIMIZATION_LEVEL ${SHADER_OPT_LEVEL}
-  CAPABILITIES ${SHADER_CAPABILITIES}
-)
+# Shader compilation needs source/import files from Slang's depfile, not the
+# application's C++ link libraries. On CMake 3.27+, let Ninja schedule shaders
+# alongside those libraries instead of waiting for every library to finish.
+function(_compile_renderer_shaders)
+  set(CMAKE_ADD_CUSTOM_COMMAND_DEPENDS_EXPLICIT_ONLY ON)
+  compile_slang(
+    "${SHADER_SLANG_FILES}"
+    "${CMAKE_BINARY_DIR}/${PROJECT_NAME}/_autogen"
+    HEADERS_VAR GENERATED_SHADER_HEADERS
+    # SPVS_VAR GENERATED_SHADER_SPIRV  # For debugging purpose
+    EXTRA_FLAGS ${SHADER_EXTRA_FLAGS}
+    DEBUG_LEVEL ${SHADER_DEBUG_LEVEL}
+    OPTIMIZATION_LEVEL ${SHADER_OPT_LEVEL}
+    CAPABILITIES ${SHADER_CAPABILITIES}
+  )
+  set(GENERATED_SHADER_HEADERS ${GENERATED_SHADER_HEADERS} PARENT_SCOPE)
+endfunction()
+_compile_renderer_shaders()
+
+# Slang leaves identical outputs untouched. MSBuild uses output timestamps and
+# would otherwise rerun Slang on every build after a touch/comment-only edit.
+if(CMAKE_GENERATOR MATCHES "Visual Studio")
+  foreach(_header IN LISTS GENERATED_SHADER_HEADERS)
+    add_custom_command(OUTPUT "${_header}" APPEND
+      COMMAND ${CMAKE_COMMAND} -E touch "${_header}")
+  endforeach()
+endif()
 
 # IDE grouping.
 source_group("Shaders"          FILES ${SHADER_SRC_SLANG_FILES} ${SHADER_H_FILES})
@@ -528,6 +578,13 @@ endif()
 if(USE_DRACO)
   include(cmake/draco.cmake)
   download_draco()
+  if(USE_DRACO_UNITY_BUILD)
+    foreach(_target IN LISTS draco_targets)
+      if(TARGET ${_target})
+        set_target_properties(${_target} PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 8)
+      endif()
+    endforeach()
+  endif()
   add_draco()
   target_compile_definitions(${PROJECT_NAME} PRIVATE USE_DRACO)
 endif()
@@ -650,6 +707,10 @@ endif() # USE_AGENTIC
 if(WIN32)
   set(RESOURCE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/resource.rc")
   target_sources(${PROJECT_NAME} PRIVATE ${RESOURCE_FILE})
+
+  # Application manifest: UTF-8 active code page, so non-ASCII command-line paths survive
+  # the narrow main(argc, argv). MSVC merges .manifest sources into the linker manifest.
+  target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest")
 endif()
 
 
@@ -790,6 +851,11 @@ _summary_bool("USE_DRACO"            ${USE_DRACO})
 _summary_bool("USE_AGENTIC"          ${USE_AGENTIC})
 _summary_bool("USE_DEFAULT_SCENE"    ${USE_DEFAULT_SCENE})
 _summary_bool("BUILD_TESTING"        ${BUILD_TESTING})
+
+_summary_section("Build performance")
+_summary_bool("Precompiled headers" ${USE_PRECOMPILED_HEADERS})
+_summary_bool("Draco unity build"   ${USE_DRACO_UNITY_BUILD})
+_summary_bool("Application unity"   ${USE_UNITY_BUILD})
 
 _summary_section("Shader compilation")
 _summary_line("Debug level"          "${SHADER_DEBUG_LEVEL}")

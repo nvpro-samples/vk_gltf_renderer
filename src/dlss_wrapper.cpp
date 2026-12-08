@@ -42,7 +42,7 @@
 #include <nvsdk_ngx_helpers.h>
 #include <nvsdk_ngx_helpers_dlssd_vk.h>
 #include <nvsdk_ngx_defs_dlssd.h>
-#include <nvsdk_ngx_helpers_dlssd.h>
+#include <nvsdk_ngx_helpers_dlssd_d3d.h>
 
 #include <glm/ext.hpp>
 

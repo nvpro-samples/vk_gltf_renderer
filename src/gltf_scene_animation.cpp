@@ -180,6 +180,12 @@ void AnimationSystem::parseSamplersAndChannels()
         channel.path = AnimationChannel::PathType::eScale;
       else if(source.target_path == "weights")
         channel.path = AnimationChannel::PathType::eWeights;
+      else if(source.target_path == "visible")
+      {
+        // glTF 2.1 core node.visible: the same write as a pointer to /nodes/N/visible
+        channel.path        = AnimationChannel::PathType::ePointer;
+        channel.pointerPath = "/nodes/" + std::to_string(source.target_node) + "/visible";
+      }
       else if(source.target_path == "pointer")
       {
         channel.path = AnimationChannel::PathType::ePointer;
@@ -201,7 +207,7 @@ void AnimationSystem::parseSamplersAndChannels()
 // Mark every node a channel moves, then walk from `nodeIndex` up to its root.
 bool AnimationSystem::isNodeAnimated(int nodeIndex) const
 {
-  const std::vector<int>& parents = m_scene.getNodeParents();
+  const std::vector<int>& parents  = m_scene.getNodeParents();
   const int               numNodes = static_cast<int>(parents.size());
   std::vector<bool>       moved(parents.size(), false);
 

@@ -354,6 +354,11 @@ public:
   /// load parameters use. Application thread only: it reads scene and model state.
   bool save(const std::filesystem::path& filename, bool selfContained = false);
 
+  // The interactive save: when writing would change the glTF version (a 2.0 scene that now uses 2.1
+  // content), asks first with a dialog offering "Save as 2.1" or Cancel; otherwise saves at once.
+  // Scripted saves (--savefile) call save() directly and only log a warning.
+  void requestSave(const std::filesystem::path& filename, bool selfContained = false);
+
 #ifdef USE_NVMCP
   /// Automation surface for the optional MCP endpoint (src/mcp_timing.cpp), which is where both
   /// of these are defined. Thread-safe: they only read the profiler's mutex-guarded snapshots.
@@ -780,6 +785,18 @@ private:
   bool m_pendingResetLayout{false};
   bool m_pendingResetSettings{false};
   bool m_openResetAllPopupNextFrame{false};
+
+  // A save waiting on the "Save as glTF 2.1" confirmation (see requestSave).
+  struct PendingVersionSave
+  {
+    std::filesystem::path       filename{};
+    bool                        selfContained{false};
+    nvvkgltf::SaveVersionChange change{};
+    bool                        openPopup{false};
+  } m_pendingVersionSave;
+
+  // save() with an optional "ask before changing the version" report (see Scene::save).
+  bool saveScene(const std::filesystem::path& filename, bool selfContained, nvvkgltf::SaveVersionChange* askBeforeChangingVersion);
 
   // Presentation mode. The registered parameter (--presentationMode, MCP) is only the request;
   // updatePresentationMode() applies it and writes the actual state back, so every path -- F11,

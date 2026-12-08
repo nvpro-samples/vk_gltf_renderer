@@ -97,6 +97,9 @@
 #include <nvvk/formats.hpp>
 #include <nvvk/mipmaps.hpp>
 #include "gltf_camera_utils.hpp"
+#include "gltf_version.hpp"
+#include "image_webp_writer.hpp"
+#include "gltf_interactivity_instance.hpp"
 #include "gltf_scene_editor.hpp"
 #include "gltf_scene_animation.hpp"
 #include "gltf_scene_transform_vk.hpp"
@@ -227,6 +230,10 @@ GltfRenderer::GltfRenderer(nvutils::ParameterRegistry* paramReg, const nvutils::
                  &m_resources.settings.isolateChannel, Persist::eNo, 0, 4);
   m_settings.add({.name = "dbgIsolateSrgb", .help = "Texture Isolate: encode the texture as sRGB (color data)", .callbackSuccess = resetOnChange},
                  &m_resources.settings.isolateSrgb, Persist::eNo);
+  m_settings.add({.name = "saveGlbVersion",
+                  .help = "GLB container version written when saving a .glb [0: auto (version loaded, or 3 when the data "
+                          "does not fit 4 GiB), 2, 3]"},
+                 &m_resources.settings.saveGlbVersion, Persist::eYes, 0, 3);
   m_settings.add({"ptOptimalShader",
                   "Compile gltf_pathtrace.slang with GLTF_USE_* gates specialized per scene "
                   "(no runtime MAT_EXT_* changes; rebuilt when the scene's material extensions change). Default on."},
@@ -282,7 +289,7 @@ GltfRenderer::GltfRenderer(nvutils::ParameterRegistry* paramReg, const nvutils::
   m_settings.add(
       {.name = "animPlay",
        .help = "Play animations [Off:0, On:1]. Default: on (last Play/Pause choice is remembered), off in headless runs. "
-               "A scene with a behavior graph never autoplays",
+               "In headless runs, off also pauses a scene's behavior graph",
        .callbackSuccess = [this](const nvutils::ParameterBase* const) { m_resources.animationControl.play = m_animPlay; }},
       &m_animPlay, Persist::eYes);
   // The ini restore writes m_animPlay directly, after a start-up scene may already have set
@@ -1268,12 +1275,14 @@ void GltfRenderer::onPostRender()
 }
 
 // One rule for every way the viewport is saved (File > Save Image, --output, --outputSamples, the
-// benchmark screenshot): a .hdr file gets the linear rendered image, so it can be measured; any
+// benchmark screenshot): a .hdr file gets the linear rendered image (.webp is written lossless), so it can be measured; any
 // other extension gets what the screen shows.
 VkResult GltfRenderer::saveViewportImage(const std::filesystem::path& filename)
 {
   const Resources::ImageType imageType =
       nvutils::extensionMatches(filename, ".hdr") ? Resources::eImgRendered : Resources::eImgTonemapped;
+  if(nvutils::extensionMatches(filename, ".webp"))
+    return saveImageAsWebp(*m_app, m_resources.gBuffers.getColorImage(imageType), m_resources.gBuffers.getSize(), filename);
   return m_app->saveImageToFile(m_resources.gBuffers.getColorImage(imageType), m_resources.gBuffers.getSize(), filename);
 }
 
@@ -2063,6 +2072,11 @@ void GltfRenderer::replaceSceneAsync(const std::filesystem::path& filename)
 // Save the scene
 bool GltfRenderer::save(const std::filesystem::path& filename, bool selfContained)
 {
+  return saveScene(filename, selfContained, nullptr);
+}
+
+bool GltfRenderer::saveScene(const std::filesystem::path& filename, bool selfContained, nvvkgltf::SaveVersionChange* askBeforeChangingVersion)
+{
   if(m_resources.getScene() && m_resources.getScene()->valid() && !filename.empty())
   {
     // The viewport view goes in the scene's extras so a reload resumes where this one stopped. The glTF
@@ -2072,14 +2086,31 @@ bool GltfRenderer::save(const std::filesystem::path& filename, bool selfContaine
 
     // Install the environment-sky writer for this save. Done here rather than at scene creation
     // so that no load path can forget it -- there is exactly one place a scene is saved.
+    m_resources.getScene()->setSaveGlbVersion(m_resources.settings.saveGlbVersion);
     m_resources.getScene()->setPreSaveHook([this](tinygltf::Model& outModel, const std::filesystem::path& destination) {
       writeEnvironmentSky(outModel, destination);
     });
 
     // Saving the scene
-    return m_resources.getScene()->save(filename, selfContained);
+    return m_resources.getScene()->save(filename, selfContained, askBeforeChangingVersion);
   }
   return false;
+}
+
+void GltfRenderer::requestSave(const std::filesystem::path& filename, bool selfContained)
+{
+  // The scene decides, on the model it would actually write (after flattening or re-externalizing
+  // external assets), before it touches any file. A change of version comes back instead of a save.
+  nvvkgltf::SaveVersionChange change;
+  if(!saveScene(filename, selfContained, &change))
+  {
+    if(!change.to.empty())
+      m_pendingVersionSave = {filename, selfContained, change, true};
+    else
+      notify("Could not save " + nvutils::utf8FromPath(filename.filename())
+                 + ". The log says why; a scene over 4 GiB needs GLB version 3 (saveGlbVersion).",
+             true);
+  }
 }
 
 #if defined(USE_DLSS)
@@ -3729,6 +3760,7 @@ void GltfRenderer::createSceneFromDescriptor(const std::filesystem::path& descri
 //
 void GltfRenderer::cleanupScene()
 {
+  m_pendingVersionSave = {};  // a waiting "Save as 2.1" belongs to the scene being replaced
   m_undoStack.clear();
   // Drop any renderer-side state tied to the outgoing Scene BEFORE the unique_ptr is reset.
   // The heap allocator is free to hand the same address back to the next Scene instance, so
@@ -4791,7 +4823,10 @@ bool GltfRenderer::updateInteractivityGraphs(VkCommandBuffer cmd)
       instance->reset();
     ctrl.clearResetRequest();
   }
-  if(!ctrl.play)
+  // A behavior graph with onTick nodes (or animations it starts) moves the scene every frame, which resets
+  // the path tracer's accumulation, so a headless still render would never reach --ptMaxSamples.
+  // --animPlay 0 (the headless default) therefore pauses the graph too: the scene stays in its initial pose.
+  if(!ctrl.play || (isHeadlessMode() && !m_animPlay))
     return false;
 
   // Ticking already applies any animation/start-driven poses synchronously, CPU-side, via

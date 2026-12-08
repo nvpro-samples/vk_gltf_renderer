@@ -718,6 +718,46 @@ This creates `manifest.json`, `requests/`, `responses/`, and `assets/` without r
 
 ---
 
+## Windows build performance
+
+MSVC builds enable the fast build options by default, including in CMake-GUI.
+Choose the Visual Studio generator and the x64 platform when creating a Windows
+build directory. With an existing Visual Studio build directory, click
+**Configure**, **Generate**, then **Open Project**, and build Release as usual.
+Existing cache overrides are respected; if you previously disabled the performance
+options, enable them explicitly in CMake-GUI before configuring again.
+
+The equivalent command-line workflow is also used by Windows CI:
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release --parallel
+```
+
+All build-performance options live in `CMakeLists.txt`. Precompiled headers cache
+stable SDK headers, excluding translation units with local implementation or
+configuration macros. Project headers stay outside the PCH so an edit invalidates
+only its consumers. Draco batching combines stable dependency sources, while
+application batching combines project sources into generated `unity_*.cxx` files.
+Editing a source then recompiles its batch. For narrower incremental rebuilds,
+disable `USE_UNITY_BUILD` while keeping precompiled headers and Draco batching
+enabled. `USE_PRECOMPILED_HEADERS`, `USE_DRACO_UNITY_BUILD`, and `USE_UNITY_BUILD`
+can be overridden independently through the cache or CMake-GUI.
+
+Shader imports remain tracked by Slang's depfiles. On CMake 3.27 and newer,
+explicit shader dependencies let Ninja schedule shaders alongside C++ library
+compilation. For Visual Studio, successful shader commands refresh their output
+timestamps so an unchanged shader does not compile again on every later build.
+Interactivity implementation headers are included by their actual consumers,
+rather than by the shared scene interface.
+
+To compare clean builds, configure first (downloaded SDKs are not compilation),
+run `cmake --build <directory> --target clean`, then time the normal build command.
+Use the same compiler, configuration, SDKs, feature gates, and parallelism on each
+repeat. For incremental checks, touch one `.cpp`, one shared header, or one shader;
+inspect the build output and follow each with a no-op build. With application
+batching disabled, a single-source edit should compile only that source and relink.
+
 ## Common Development Workflows
 
 ### Add a command-line parameter

@@ -141,7 +141,7 @@ albedo. See the [README](README.md).
 | AN-1 | N | `α_t = mix(α, 1, strength²)`, `α_b = α` | math:ANISO | covered |
 | AN-2 | N | The distribution `1 / (π α_t α_b ((h.t)²/α_t² + (h.b)²/α_b² + (h.n)²)²)` | math:ANISO (vs `D_GGX_anisotropic`), math:GGX (normalization) | covered |
 | AN-3 | I | `V_GGX_anisotropic` | math:ANISO | covered |
-| AN-4 | N | Direction = `(tex.rg · 2 - 1)` rotated by `anisotropyRotation`, strength = factor × tex.b, default texel (1, 0.5, 1) | none | todo |
+| AN-4 | N | Direction = `(tex.rg · 2 - 1)` rotated by `anisotropyRotation`, strength = factor × tex.b, default texel (1, 0.5, 1) | manual: render `AnisotropyRotationTest` (the rotated meshes must look like the unrotated ones); no automated check | todo |
 | AN-5 | N | The lobes of the base specular and the metal use the anisotropic distribution | compose: anisotropy, aniso + retro + iridescence | covered |
 
 ## KHR_materials_iridescence

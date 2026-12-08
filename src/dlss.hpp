@@ -266,10 +266,12 @@ public:
     float        intensity              = 1.0f;
     float        localToneStrength      = 1.0f;
     float        localStructureStrength = 1.0f;
-    float        globalToneStrength     = 1.0f;
     float        skinStructureStrength  = 1.0f;
-    unsigned int style                  = 0;
+    unsigned int style                  = 0;  // DLSSNR.Style: undocumented in the SDK, exposed raw for experiments
+    int          renderPreset           = 0;  // NVSDK_NGX_DLSSNR_Hint_Render_Preset, baked at feature creation
     bool         useAutoMask            = false;
+    // How the control mask and the skin automask combine when both apply (NVSDK_NGX_DLSSNR_Mask_Blend_Mode).
+    int maskBlendMode = 0;
   };
 
   bool isNrAvailable() const { return m_nrAvailable; }

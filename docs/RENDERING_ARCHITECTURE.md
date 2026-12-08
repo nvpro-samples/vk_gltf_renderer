@@ -122,15 +122,17 @@ select the mode at runtime via `frameInfo->visualization`.
 parseScene():
   1. Snapshot current render-node state (worldMatrix, materialID, renderPrimID, visible)
   2. clearParsedData()                    -- wipe render nodes, primitives, lights
-  3. createMissingTangentsForModel()      -- ensure tangent attributes exist (stabilizes primitive keys)
-  4. primMap = buildPrimitiveKeyMap()     -- register unique primitives (by Scene::primitiveKey) in deterministic order
+  3. convertStripsAndFans()               -- triangle strips and fans become triangle lists (both renderers draw lists only);
+                                            points and lines are skipped later, in buildPrimitiveKeyMap
+  4. createMissingTangentsForModel()      -- ensure tangent attributes exist (stabilizes primitive keys)
+  5. primMap = buildPrimitiveKeyMap()     -- register unique primitives (by Scene::primitiveKey) in deterministic order
                                             (by mesh index, then primitive index — not traversal order)
-  5. For each root node in current scene:
+  6. For each root node in current scene:
        traverseSceneGraph(depth-first):
          - collect lights via handleLightTraversal()
          - collect render nodes via handleRenderNode(nodeID, worldMatrix, primMap)
-  6. updateRenderNodesFull()             -- apply animations, skinning, morph, visibility
-  7. Diff against snapshot → set dirty flags:
+  7. updateRenderNodesFull()             -- apply animations, skinning, morph, visibility
+  8. Diff against snapshot → set dirty flags:
        renderNodesVk / renderNodesRtx    (indices that changed)
        allRenderNodesDirty               (count changed or ≥ kFullUpdateRatio dirty)
        materials, primitivesChanged, lights

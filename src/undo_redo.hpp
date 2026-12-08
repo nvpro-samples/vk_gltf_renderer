@@ -250,7 +250,7 @@ private:
 
 //--------------------------------------------------------------------------------------------------
 // SetNodeExtensionCommand - Undo/redo for adding or toggling a KHR_node_* boolean extension
-// (visibility / selectability / hoverability) on a node.
+// (selectability / hoverability / shadow casting) on a node.
 //
 // Generic over the extension key: stores the raw tinygltf::Value before/after (a default-constructed,
 // NULL_TYPE value means "the extension was absent" -> undo erases the key instead of restoring it) and
@@ -281,6 +281,27 @@ private:
   tinygltf::Value  m_oldValue;
   tinygltf::Value  m_newValue;
   std::string      m_description;
+};
+
+//--------------------------------------------------------------------------------------------------
+// SetNodeVisibleCommand - Undo/redo for the core glTF 2.1 node.visible flag.
+//--------------------------------------------------------------------------------------------------
+
+class SetNodeVisibleCommand : public ICommand
+{
+public:
+  SetNodeVisibleCommand(nvvkgltf::Scene& scene, int nodeIndex, bool visible);
+
+  void                      execute() override { apply(m_newVisible); }
+  void                      undo() override { apply(!m_newVisible); }
+  [[nodiscard]] std::string description() const override { return m_newVisible ? "Show node" : "Hide node"; }
+
+private:
+  void apply(bool visible);
+
+  nvvkgltf::Scene& m_scene;
+  int              m_nodeIndex  = -1;
+  bool             m_newVisible = true;
 };
 
 //--------------------------------------------------------------------------------------------------

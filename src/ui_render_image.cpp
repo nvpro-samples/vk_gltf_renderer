@@ -171,7 +171,7 @@ void Dialog::drawSetup(GLFWwindow* window, const Action& writeRecipe, const Acti
   {
     const std::filesystem::path picked =
         nvgui::windowSaveFileDialog(window, "Render Image: Output Image",
-                                    "Image Files|*.png;*.jpg;*.hdr|PNG Files|*.png|JPG Files|*.jpg|HDR Files|*.hdr",
+                                    "Image Files|*.png;*.jpg;*.webp;*.hdr|PNG Files|*.png|JPG Files|*.jpg|WebP Files|*.webp|HDR Files|*.hdr",
                                     pathFromText(m_outputText));
     if(!picked.empty())
       setText(m_outputText, sizeof(m_outputText), picked);

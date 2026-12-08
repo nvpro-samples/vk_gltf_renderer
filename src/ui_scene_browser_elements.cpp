@@ -196,7 +196,7 @@ void UiSceneBrowser::ensureElementRegistry()
     d.columns.push_back(
         {"Children", 70.0f, true, [this](int i) { cellRightInt(int(m_scene->getModel().nodes[i].children.size())); }});
     d.columns.back().sortKey = [this](int i) { return double(m_scene->getModel().nodes[i].children.size()); };
-    // Inline visibility toggle (KHR_node_visibility): hide/show the node and its subtree from rendering.
+    // Inline visibility toggle (node.visible): hide/show the node and its subtree from rendering.
     d.columns.push_back(
         {"", 26.0f, false, [this](int i) {
            tinygltf::Node&           node = m_scene->editor().getNodeForEdit(i);
@@ -204,16 +204,7 @@ void UiSceneBrowser::ensureElementRegistry()
            ImGui::BeginDisabled(m_scene->isNodeReadOnly(i));
            if(ImGui::SmallButton((std::string(vis.visible ? ICON_MS_VISIBILITY : ICON_MS_VISIBILITY_OFF) + "###vis").c_str()))
            {
-             // Snapshot the prior extension payload (or "absent") and compute the new one via the typed
-             // setter on a scratch node, so the toggle is a normal undoable edit instead of a direct write.
-             tinygltf::Value oldValue = tinygltf::utils::hasElementName(node.extensions, KHR_NODE_VISIBILITY_EXTENSION_NAME) ?
-                                            node.extensions.at(KHR_NODE_VISIBILITY_EXTENSION_NAME) :
-                                            tinygltf::Value{};
-             tinygltf::Node scratch;
-             tinygltf::utils::setNodeVisibility(scratch, {!vis.visible});
-             m_undoStack->executeCommand(std::make_unique<SetNodeExtensionCommand>(
-                 *m_scene, i, KHR_NODE_VISIBILITY_EXTENSION_NAME, oldValue,
-                 scratch.extensions.at(KHR_NODE_VISIBILITY_EXTENSION_NAME), vis.visible ? "Hide node" : "Show node"));
+             m_undoStack->executeCommand(std::make_unique<SetNodeVisibleCommand>(*m_scene, i, !vis.visible));
              // render-only change; no list rebuild needed
            }
            if(ImGui::IsItemHovered())
@@ -362,7 +353,6 @@ void UiSceneBrowser::ensureElementRegistry()
       const int          idx = int(m_scene->getModel().materials.size());
       tinygltf::Material mat = m_scene->getModel().materials[i];
       mat.name += "_copy";
-      mat.uid.clear();  // copies don't keep the glTF 2.1 uid, which is unique per file
       m_undoStack->executeCommand(std::make_unique<MaterialLifecycleCommand>(*m_scene, idx, mat, true, "Duplicate material"));
       markCachesDirty();
       m_selection->selectMaterial(idx);

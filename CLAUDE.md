@@ -37,6 +37,7 @@ C++20. Host and device share structs via `shaders/shaderio.h`.
 | MCP shader timing: enabling `--mcp`, the tool surface, measuring a change | [docs/mcp.md](docs/mcp.md) |
 | Runtime behavior, editor workflows, features | [docs/user-guide.md](docs/user-guide.md) |
 | DLSS / OptiX / OIDN denoising, motion vectors, jitter/reset (incl. why animated meshes ghost) | [docs/denoising.md](docs/denoising.md) |
+| Windows clean / incremental build performance, CMake-GUI, PCH and unity tradeoffs | [docs/developer.md](docs/developer.md) (§ Windows build performance) |
 | Headless timing / scripted GPU benchmarks / convergence against each build's own reference | [docs/benchmarking.md](docs/benchmarking.md), [utils/benchmark/README.md](utils/benchmark/README.md) |
 | File > Render Image, render recipes (`vk_gltf_renderer <recipe>`) | [docs/user-guide.md](docs/user-guide.md) (§ Rendering an Image); code in `src/ui_render_image.*`, `src/renderer_recipe.cpp` |
 | Capture the UI (panels + viewport) or script-drive selection to review UI/UX | [docs/benchmarking.md](docs/benchmarking.md) (§ UI inspection) |
@@ -232,7 +233,8 @@ you are expected to keep them that way:
 ```bash
 # Sibling clone recommended: nvpro_core2 next to vk_gltf_renderer
 # (CMake auto-downloads nvpro_core2 into build/_deps if not found locally)
-# Windows
+# Windows: fast build options default ON with MSVC (also in CMake-GUI).
+# See docs/developer.md § Windows build performance for CMake-GUI and build-mode tradeoffs.
 cmake -B build -S . -A x64
 cmake --build build --config Release
 ./_bin/Release/vk_gltf_renderer.exe

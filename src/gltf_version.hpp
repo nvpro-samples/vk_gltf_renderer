@@ -60,5 +60,7 @@ std::string findGltf21Feature(const tinygltf::Model& model);
 // The `asset.version` a save should write: "2.1" if the model uses a 2.1 feature or its minVersion
 // asks for 2.1, otherwise "2.0", so files without 2.1 content stay readable by 2.0-only loaders.
 std::string gltfVersionForSave(const tinygltf::Model& model);
+// Same, for a caller that already has `findGltf21Feature(model)` (it walks the whole model).
+std::string gltfVersionForSave(const tinygltf::Model& model, const std::string& feature);
 
 }  // namespace nvvkgltf

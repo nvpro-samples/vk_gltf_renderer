@@ -27,6 +27,7 @@
 
 #include "tinygltf_utils.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
@@ -103,18 +104,31 @@ void tinygltf::utils::setDisplacement(tinygltf::Material& tmat, const KHR_materi
 
 KHR_materials_emissive_strength tinygltf::utils::getEmissiveStrength(const tinygltf::Material& tmat)
 {
-  KHR_materials_emissive_strength gmat;
-  if(const auto* ext = tinygltf::utils::findExtension(tmat.extensions, KHR_MATERIALS_EMISSIVE_STRENGTH_EXTENSION_NAME))
-  {
-    tinygltf::utils::getValue(*ext, "emissiveStrength", gmat.emissiveStrength);
-  }
-  return gmat;
+  return KHR_materials_emissive_strength{static_cast<float>(tmat.emissiveStrength)};
 }
 
 void tinygltf::utils::setEmissiveStrength(tinygltf::Material& tmat, const KHR_materials_emissive_strength& emissiveStrength)
 {
-  tinygltf::Value& ext = tinygltf::utils::ensureExtension(tmat.extensions, KHR_MATERIALS_EMISSIVE_STRENGTH_EXTENSION_NAME);
-  tinygltf::utils::setValue(ext, "emissiveStrength", emissiveStrength.emissiveStrength);
+  tmat.emissiveStrength = emissiveStrength.emissiveStrength;
+}
+
+void tinygltf::utils::promoteEmissiveStrength(tinygltf::Model& model)
+{
+  for(size_t m = 0; m < model.materials.size(); m++)
+  {
+    tinygltf::Material&              material = model.materials[m];
+    tinygltf::ExtensionMap::iterator it = material.extensions.find(KHR_MATERIALS_EMISSIVE_STRENGTH_EXTENSION_NAME);
+    if(it == material.extensions.end())
+      continue;
+    // PROVISIONAL(Khronos MR 19): when a material has both, the extension wins, so a 2.0 reader
+    // shows the same thing. The extension is dropped here, which removes the ambiguity.
+    double strength = 1.0;
+    tinygltf::utils::getValue(it->second, "emissiveStrength", strength);
+    material.emissiveStrength = strength;
+    material.extensions.erase(it);
+  }
+  std::erase(model.extensionsUsed, KHR_MATERIALS_EMISSIVE_STRENGTH_EXTENSION_NAME);
+  std::erase(model.extensionsRequired, KHR_MATERIALS_EMISSIVE_STRENGTH_EXTENSION_NAME);
 }
 
 glm::vec3 tinygltf::utils::getConstantEmissiveRadiance(const tinygltf::Material& tmat)
@@ -428,18 +442,100 @@ void tinygltf::utils::setExtDlssNr(tinygltf::Material& tmat, const EXT_DLSS_NR& 
 
 KHR_node_visibility tinygltf::utils::getNodeVisibility(const tinygltf::Node& node)
 {
-  KHR_node_visibility gnode;
-  if(const auto* ext = tinygltf::utils::findExtension(node.extensions, KHR_NODE_VISIBILITY_EXTENSION_NAME))
-  {
-    tinygltf::utils::getValue(*ext, "visible", gnode.visible);
-  }
-  return gnode;
+  return KHR_node_visibility{node.visible};
 }
 
 void tinygltf::utils::setNodeVisibility(tinygltf::Node& node, const KHR_node_visibility& visibility)
 {
-  tinygltf::Value& ext = tinygltf::utils::ensureExtension(node.extensions, KHR_NODE_VISIBILITY_EXTENSION_NAME);
-  tinygltf::utils::setValue(ext, "visible", visibility.visible);
+  node.visible = visibility.visible;
+}
+
+void tinygltf::utils::promoteNodeVisibility(tinygltf::Model& model)
+{
+  for(tinygltf::Node& node : model.nodes)
+  {
+    auto it = node.extensions.find(KHR_NODE_VISIBILITY_EXTENSION_NAME);
+    if(it == node.extensions.end())
+      continue;
+    // When a node has both, the extension takes precedence over core `visible`, so a 2.0 reader
+    // that only knows the extension shows the same thing (KHR_node_visibility true + visible false
+    // is shown). The extension is dropped here, which removes the ambiguity.
+    bool extVisible = true;
+    tinygltf::utils::getValue(it->second, "visible", extVisible);
+    node.visible = extVisible;
+    node.extensions.erase(it);
+  }
+  std::erase(model.extensionsUsed, KHR_NODE_VISIBILITY_EXTENSION_NAME);
+  std::erase(model.extensionsRequired, KHR_NODE_VISIBILITY_EXTENSION_NAME);
+}
+
+void tinygltf::utils::promoteAnimationPointers(tinygltf::Model& model)
+{
+  // Stored KHR_animation_pointer targets follow the promoted properties, so a saved file doesn't
+  // target a removed extension (see canonicalPointerPath).
+  for(size_t a = 0; a < model.animations.size(); a++)
+  {
+    tinygltf::Animation& animation = model.animations[a];
+    for(size_t c = 0; c < animation.channels.size(); c++)
+    {
+      tinygltf::ExtensionMap&          targetExtensions = animation.channels[c].target_extensions;
+      tinygltf::ExtensionMap::iterator ext              = targetExtensions.find("KHR_animation_pointer");
+      if(ext == targetExtensions.end())
+        continue;
+      std::string pointer;
+      tinygltf::utils::getValue(ext->second, "pointer", pointer);
+      const std::string canonical = canonicalPointerPath(pointer);
+      if(!pointer.empty() && canonical != pointer)
+        tinygltf::utils::setValue(ext->second, "pointer", canonical);
+    }
+  }
+}
+
+void tinygltf::utils::demotePromotedExtensions(tinygltf::Model& model)
+{
+  // EXT_texture_webp: the image is referenced through texture.source and image.mimeType says WebP.
+  // A texture that also has its own `source` keeps the extension: that source is the fallback image
+  // and overwriting it would lose it.
+  for(size_t t = 0; t < model.textures.size(); t++)
+  {
+    tinygltf::Texture&               texture = model.textures[t];
+    tinygltf::ExtensionMap::iterator it      = texture.extensions.find(EXT_TEXTURE_WEBP_EXTENSION_NAME);
+    if(it == texture.extensions.end())
+      continue;
+    if(texture.source >= 0)
+      continue;
+    int source = -1;
+    tinygltf::utils::getValue(it->second, "source", source);
+    if(source < 0 || source >= static_cast<int>(model.images.size()))
+      continue;
+    texture.source = source;
+    if(model.images[source].mimeType.empty())
+      model.images[source].mimeType = "image/webp";
+    texture.extensions.erase(it);
+  }
+  // Quantized attributes need no declaration.
+  std::erase(model.extensionsRequired, "KHR_mesh_quantization");
+  std::erase(model.extensionsUsed, "KHR_mesh_quantization");
+  // The WebP extension stays listed only while some texture still uses it (syncExtensionsUsed
+  // prunes names that are no longer present, but keeps required ones).
+  bool webpStillUsed = false;
+  for(size_t t = 0; t < model.textures.size() && !webpStillUsed; t++)
+    webpStillUsed = model.textures[t].extensions.contains(EXT_TEXTURE_WEBP_EXTENSION_NAME);
+  if(!webpStillUsed)
+    std::erase(model.extensionsRequired, EXT_TEXTURE_WEBP_EXTENSION_NAME);
+}
+
+std::string tinygltf::utils::canonicalPointerPath(const std::string& path)
+{
+  // KHR_node_visibility's pointer became the core node property.
+  constexpr std::string_view kLegacy = "/extensions/KHR_node_visibility/visible";
+  if(path.starts_with("/nodes/") && path.ends_with(kLegacy))
+    return path.substr(0, path.size() - kLegacy.size()) + "/visible";
+  // KHR_materials_emissive_strength's pointer became the core material property too.
+  constexpr std::string_view kLegacyEmissive = "/extensions/KHR_materials_emissive_strength/emissiveStrength";
+  if(path.starts_with("/materials/") && path.ends_with(kLegacyEmissive))
+    return path.substr(0, path.size() - kLegacyEmissive.size()) + "/emissiveStrength";
+  return path;
 }
 
 KHR_node_hoverability tinygltf::utils::getNodeHoverability(const tinygltf::Node& node)
@@ -636,6 +732,10 @@ bool tinygltf::utils::getMeshoptCompression(const tinygltf::BufferView& bview, K
     else if(filter == "EXPONENTIAL")
     {
       mcomp.compressionFilter = KHR_meshopt_compression::MESHOPT_COMPRESSION_FILTER_EXPONENTIAL;
+    }
+    else if(filter == "COLOR")
+    {
+      mcomp.compressionFilter = KHR_meshopt_compression::MESHOPT_COMPRESSION_FILTER_COLOR;
     }
 
 
