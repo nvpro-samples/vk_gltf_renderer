@@ -177,13 +177,17 @@ public:
 
   // GPU image view for a glTF texture / image index, or VK_NULL_HANDLE when out of range or not
   // resident (e.g. an unused image that was not uploaded). Used by the UI to build thumbnails.
+  // imageView() is also null for an image that could not be decoded (it holds a 1x1 stand-in), so the UI
+  // draws its placeholder instead of the stand-in.
   [[nodiscard]] VkImageView textureView(uint32_t textureIndex) const
   {
     return textureIndex < m_textures.size() ? m_textures[textureIndex].descriptor.imageView : VK_NULL_HANDLE;
   }
   [[nodiscard]] VkImageView imageView(uint32_t imageIndex) const
   {
-    return imageIndex < m_images.size() ? m_images[imageIndex].imageTexture.descriptor.imageView : VK_NULL_HANDLE;
+    return imageIndex < m_images.size() && !m_images[imageIndex].placeholder ?
+               m_images[imageIndex].imageTexture.descriptor.imageView :
+               VK_NULL_HANDLE;
   }
   const GpuMemoryTracker& getMemoryTracker() const { return m_memoryTracker; }
   GpuMemoryTracker&       getMemoryTracker() { return m_memoryTracker; }
@@ -201,6 +205,9 @@ public:
   {
     // GPU image.
     nvvk::Image imageTexture{};
+    // True when imageTexture is the 1x1 stand-in for an image that is missing, unreadable or in a format
+    // that is not supported (see materializeImage).
+    bool placeholder{false};
 
     // Loaded information.
     std::string imgName{};

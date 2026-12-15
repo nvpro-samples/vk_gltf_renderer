@@ -166,12 +166,16 @@ struct Settings
   nvvkgltf::TextureBinding isolateBinding;          // which use of a texture in that material; texture < 0: none
   int                      isolateChannel = 0;      // 0 = RGB, 1..4 = R, G, B, A
   bool                     isolateSrgb    = false;  // color data (base color, emissive, ...): show it as authored
+  int                      thumbnailSize   = 256;    // Capture Thumbnail: longer side in pixels
+  int                      thumbnailFormat = 1;      // Capture Thumbnail: nvvkgltf::ThumbnailFormat (0 PNG, 1 WebP)
   int  saveGlbVersion           = 0;  // .glb container written by save: 0 = auto (loaded version, 3 if > 4 GiB), 2, 3
   bool wireframe                = false;                      // Wireframe overlay on rendered meshes
   shaderio::EnvSystem envSystem = shaderio::EnvSystem::eSky;  // Environment system: Sky or HDR
   bool                showAxis  = true;                       // Show the axis (bottom left)
 
   bool showNodeIcons = true;  // Glyph of every light and camera (the selected one is always shown)
+  bool showSelectedBoundingVolume = true;  // the selected node's bounding volume
+  bool showBoundingVolumes        = false;  // glTF 2.1 node.boundingVolume wireframes, colored by hierarchy depth
 
   bool  showStatusBar           = true;   // Status bar along the bottom of the window
   bool  showGrid                = false;  // Show infinite grid
@@ -303,11 +307,11 @@ struct Settings
   bool      envSaveToGltf           = false;
   bool      useInfinitePlane        = false;                     // Use infinite plane
   bool      isShadowCatcher         = true;                      // Infinite place only catch shadow
+  bool      catcherReflection       = true;                      // The catching plane also reflects the scene
   float     infinitePlaneDistance   = 0;                         // Distance/height of the infinite plane
   glm::vec3 infinitePlaneBaseColor  = glm::vec3(0.5, 0.5, 0.5);  // Default gray color
   float     infinitePlaneMetallic   = 0.0;                       // Default non-metallic
-  float     infinitePlaneRoughness  = 0.5;                       // Default medium roughness
-  float     shadowCatcherDarkness   = 0.0f;                      // Non-physical shadow darkening
+  float     infinitePlaneRoughness  = 1.0;                       // Default fully rough
   bool      dlssRrHardwareAvailable = false;  // DLSS Ray Reconstruction hardware/extensions available (set at startup)
   bool dlssSrHardwareAvailable = false;  // DLSS Super Resolution / DLAA hardware/extensions available (set at startup)
   bool serHardwareAvailable    = false;  // VK_EXT_ray_tracing_invocation_reorder enabled on the device (set at startup)

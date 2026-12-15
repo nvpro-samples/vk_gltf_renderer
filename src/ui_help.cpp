@@ -18,6 +18,7 @@
  */
 
 #include "ui_help.hpp"
+#include <volk.h>
 
 #include <algorithm>
 #include <array>

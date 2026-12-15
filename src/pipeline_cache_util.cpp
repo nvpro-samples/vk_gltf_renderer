@@ -25,6 +25,7 @@
 //
 
 #include "pipeline_cache_util.hpp"
+#include <volk.h>
 #include <fstream>
 #include "cache_dir.hpp"
 #include <vector>

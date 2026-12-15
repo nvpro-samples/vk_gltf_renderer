@@ -57,7 +57,9 @@ struct BenchmarkOptions
   int                   pickNodeIndex{-1};  // Scene-graph node to pick as a viewport click would; < 0 clears selection
   int  selectCameraIndex{-1};               // glTF camera to select (as the Cameras list does); < 0 clears selection
   int  selectLightIndex{-1};                // glTF light to select (as the Lights list does); < 0 clears selection
+  int  selectShapeIndex{-1};                // glTF 2.1 shape to select (as the Shapes list does); < 0 clears selection
   bool fitObjectTrigger{false};             // Pulse: fit camera to the selection (Fit Object)
+  bool                  captureThumbnailTrigger{false};  // Pulse: capture the viewport as the glTF 2.1 asset.thumbnail
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -84,7 +86,9 @@ public:
     std::function<void(int)> pickSceneNode;      // Pick a scene-graph node's first render node, as a viewport click
     std::function<void(int)> selectSceneCamera;  // Select a glTF camera by index, as the Cameras list does
     std::function<void(int)> selectSceneLight;   // Select a glTF light by index, as the Lights list does
+    std::function<void(int)> selectSceneShape;   // Select a glTF 2.1 shape by index, as the Shapes list does
     std::function<void()>    fitObject;          // Fit the camera to the selection (Ctrl+F)
+    std::function<void()>    captureThumbnail;   // Asset Info > Capture: the viewport becomes asset.thumbnail
   };
 
   // Snapshot of the headless run configuration, passed to every timing call.

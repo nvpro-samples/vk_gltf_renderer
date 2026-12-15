@@ -68,6 +68,12 @@ set(TEST_SOURCES
     test_meshopt_decode.cpp
     # Image decoding (WebP path of the shared loader)
     test_image_loader.cpp
+    # Overlay draw list: commands from style changes, the revision a GPU copy compares, the shape builders
+    test_overlay_list.cpp
+    ${CMAKE_SOURCE_DIR}/src/gizmo_overlay_list.cpp
+    # Light and camera glyphs of the overlay: what is gathered from a scene, when the list is rebuilt, picking
+    test_node_icons.cpp
+    ${CMAKE_SOURCE_DIR}/src/gizmo_node_icons.cpp
     # Phase 1 (env pipeline): CPU-only unit test for nvvk::buildEnvAliasmap (Vose)
     test_alias_table.cpp
     # OMI_environment_sky serializer: round-trip incl. unmodelled-key passthrough
@@ -96,11 +102,14 @@ set(TEST_SOURCES
     # Optional external generation bridge
     ${CMAKE_SOURCE_DIR}/src/agentic_bridge.cpp
     # Local glTF scene implementation
+    ${CMAKE_SOURCE_DIR}/src/asset_thumbnail.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_environment_sky.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_compact_model.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_compact_scene.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_material_cache.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_scene.cpp
+    ${CMAKE_SOURCE_DIR}/src/gltf_bounding_volumes.cpp
+    ${CMAKE_SOURCE_DIR}/src/gltf_bounding_volume_lines.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_scene_editor.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_image_loader.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_scene_animation.cpp
@@ -226,6 +235,7 @@ add_executable(${BENCHMARK_NAME}
     ${CMAKE_SOURCE_DIR}/src/gltf_compact_model.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_compact_scene.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_scene.cpp
+    ${CMAKE_SOURCE_DIR}/src/gltf_bounding_volumes.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_scene_editor.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_image_loader.cpp
     ${CMAKE_SOURCE_DIR}/src/gltf_scene_animation.cpp

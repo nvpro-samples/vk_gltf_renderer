@@ -309,6 +309,17 @@ void collectReferencedResources(const tinygltf::Model& model, UsedResources& use
     if(extraMeshes[m] >= 0)
       used.meshes.insert(extraMeshes[m]);
 
+  // A glTF 2.1 `convexMesh` or `mesh` shape names a mesh that no node draws, so the traversal above never
+  // reaches it. Without this the mesh is dropped as an orphan and the shape keeps an index into nothing.
+  for(size_t s = 0; s < model.shapes.size(); s++)
+  {
+    const tinygltf::Shape& shape = model.shapes[s];
+    if(shape.convexMesh.mesh >= 0)
+      used.meshes.insert(shape.convexMesh.mesh);
+    if(shape.mesh.mesh >= 0)
+      used.meshes.insert(shape.mesh.mesh);
+  }
+
   // 2. Collect material references from used meshes
   for(int meshIdx : used.meshes)
   {
@@ -373,6 +384,10 @@ void collectReferencedResources(const tinygltf::Model& model, UsedResources& use
     if(texture.sampler >= 0)
       used.samplers.insert(texture.sampler);
   }
+
+  // glTF 2.1 `asset.thumbnail` names an image no texture uses: keep it (see updateAllReferences for the remap).
+  if(model.asset.thumbnail >= 0 && model.asset.thumbnail < static_cast<int>(model.images.size()))
+    used.images.insert(model.asset.thumbnail);
 
   // 5. Keep animations that reference valid nodes or materials/lights
   for(size_t animIdx = 0; animIdx < model.animations.size(); ++animIdx)
@@ -502,6 +517,16 @@ void updateAllReferences(tinygltf::Model&                 model,
           ext.Get<tinygltf::Value::Object>()["light"] = tinygltf::Value(lightRemap[oldIdx]);
       }
     }
+  }
+
+  model.asset.thumbnail = safeRemap(model.asset.thumbnail, imageRemap);
+
+  // The mesh a glTF 2.1 shape names moves with the rest (see collectReferencedResources).
+  for(size_t s = 0; s < model.shapes.size(); s++)
+  {
+    tinygltf::Shape& shape = model.shapes[s];
+    shape.convexMesh.mesh  = safeRemap(shape.convexMesh.mesh, meshRemap);
+    shape.mesh.mesh        = safeRemap(shape.mesh.mesh, meshRemap);
   }
 
   // Update mesh primitives

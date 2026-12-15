@@ -3262,6 +3262,65 @@ nvutils::Bbox nvvkgltf::Scene::getSceneBounds() const
   return m_sceneBounds;
 }
 
+nvutils::Bbox nvvkgltf::Scene::nodeOwnDrawnBounds(int nodeID, const glm::mat4& toTarget) const
+{
+  nvutils::Bbox bounds;
+  if(nodeID < 0 || nodeID >= static_cast<int>(m_model.nodes.size()))
+    return bounds;
+  const tinygltf::Node& node = m_model.nodes[nodeID];
+
+  // A placing node whose referenced file is static draws the file's meshes straight from its instance set:
+  // they are not nodes, so node.mesh is -1 and the model alone shows nothing here.
+  if(const InstanceSet* set = getInstanceSet(nodeID))
+  {
+    for(const InstanceSet::Entry& entry : set->entries)
+      if(entry.mesh >= 0 && entry.mesh < static_cast<int>(m_model.meshes.size()))
+        for(const tinygltf::Primitive& primitive : m_model.meshes[entry.mesh].primitives)
+        {
+          glm::vec3 bmin, bmax;
+          if(tinygltf::utils::getPrimitivePositionBounds(m_model, primitive, bmin, bmax))
+            bounds.insert(nvutils::Bbox(bmin, bmax).transform(toTarget * entry.local));
+        }
+    return bounds;
+  }
+
+  if(node.mesh < 0 || node.mesh >= static_cast<int>(m_model.meshes.size()))
+    return bounds;
+  nvutils::Bbox meshBounds;
+  for(const tinygltf::Primitive& primitive : m_model.meshes[node.mesh].primitives)
+  {
+    glm::vec3 bmin, bmax;
+    if(tinygltf::utils::getPrimitivePositionBounds(m_model, primitive, bmin, bmax))
+      meshBounds.insert(nvutils::Bbox(bmin, bmax));
+  }
+  if(meshBounds.isEmpty())
+    return bounds;
+  // EXT_mesh_gpu_instancing: one box per instance, as getRenderNodeBbox does (the list has one
+  // matrix per render node, so each instance repeats per primitive: same boxes).
+  const std::span<const glm::mat4> instances = m_renderNodeRegistry.getLocalMatrices(nodeID);
+  if(!instances.empty())
+  {
+    for(size_t i = 0; i < instances.size(); i++)
+      bounds.insert(meshBounds.transform(toTarget * instances[i]));
+    return bounds;
+  }
+  // The registry holds the scene being drawn, so a node only another scene reaches has no render node and no
+  // matrices there. Its instances are in the extension itself, which every scene's nodes carry.
+  if(tinygltf::utils::hasElementName(node.extensions, EXT_MESH_GPU_INSTANCING_EXTENSION_NAME))
+  {
+    const tinygltf::Value& ext = tinygltf::utils::getElementValue(node.extensions, EXT_MESH_GPU_INSTANCING_EXTENSION_NAME);
+    const std::vector<glm::mat4> placements = gpuInstancingMatrices(ext.Get("attributes"));
+    if(!placements.empty())
+    {
+      for(size_t i = 0; i < placements.size(); i++)
+        bounds.insert(meshBounds.transform(toTarget * placements[i]));
+      return bounds;
+    }
+  }
+  bounds.insert(meshBounds.transform(toTarget));
+  return bounds;
+}
+
 nvutils::Bbox nvvkgltf::Scene::computeNodeSubtreeBounds(int nodeID) const
 {
   nvutils::Bbox bounds;
@@ -3284,42 +3343,9 @@ nvutils::Bbox nvvkgltf::Scene::computeNodeSubtreeBounds(int nodeID) const
     visited[id]                = true;
     const tinygltf::Node& node = m_model.nodes[id];
 
-    if(const InstanceSet* set = getInstanceSet(id))
-    {
-      for(const InstanceSet::Entry& entry : set->entries)
-        if(entry.mesh >= 0 && entry.mesh < static_cast<int>(m_model.meshes.size()))
-          for(const tinygltf::Primitive& primitive : m_model.meshes[entry.mesh].primitives)
-          {
-            glm::vec3 bmin, bmax;
-            if(tinygltf::utils::getPrimitivePositionBounds(m_model, primitive, bmin, bmax))
-              bounds.insert(nvutils::Bbox(bmin, bmax).transform(toRoot * entry.local));
-          }
-    }
-    else if(node.mesh >= 0 && node.mesh < static_cast<int>(m_model.meshes.size()))
-    {
-      nvutils::Bbox meshBounds;
-      for(const tinygltf::Primitive& primitive : m_model.meshes[node.mesh].primitives)
-      {
-        glm::vec3 bmin, bmax;
-        if(tinygltf::utils::getPrimitivePositionBounds(m_model, primitive, bmin, bmax))
-          meshBounds.insert(nvutils::Bbox(bmin, bmax));
-      }
-      if(!meshBounds.isEmpty())
-      {
-        // EXT_mesh_gpu_instancing: one box per instance, as getRenderNodeBbox does (the list has one
-        // matrix per render node, so each instance repeats per primitive: same boxes).
-        const std::span<const glm::mat4> instances = m_renderNodeRegistry.getLocalMatrices(id);
-        if(!instances.empty())
-        {
-          for(const glm::mat4& instance : instances)
-            bounds.insert(meshBounds.transform(toRoot * instance));
-        }
-        else
-        {
-          bounds.insert(meshBounds.transform(toRoot));
-        }
-      }
-    }
+    const nvutils::Bbox own = nodeOwnDrawnBounds(id, toRoot);  // empty bounds would widen `bounds`, not leave it
+    if(!own.isEmpty())
+      bounds.insert(own);
 
     for(int child : node.children)
       if(child >= 0 && child < static_cast<int>(m_model.nodes.size()))
@@ -3448,13 +3474,14 @@ bool nvvkgltf::Scene::handleRenderNode(int nodeID, glm::mat4 worldMatrix, const 
 }
 
 // EXT_mesh_gpu_instancing: the local matrix of each instance, T * R * S.
-std::vector<glm::mat4> nvvkgltf::Scene::gpuInstancingMatrices(const tinygltf::Value& attributes)
+std::vector<glm::mat4> nvvkgltf::Scene::gpuInstancingMatrices(const tinygltf::Value& attributes) const
 {
   std::vector<glm::vec3> tStorage, sStorage;
   std::vector<glm::quat> rStorage;
-  std::span<glm::vec3> translations = tinygltf::utils::getAttributeData3(m_model, attributes, "TRANSLATION", &tStorage);
-  std::span<glm::quat> rotations    = tinygltf::utils::getAttributeData3(m_model, attributes, "ROTATION", &rStorage);
-  std::span<glm::vec3> scales       = tinygltf::utils::getAttributeData3(m_model, attributes, "SCALE", &sStorage);
+  const tinygltf::Model& model = m_model;
+  std::span<const glm::vec3> translations = tinygltf::utils::getAttributeData3(model, attributes, "TRANSLATION", &tStorage);
+  std::span<const glm::quat> rotations = tinygltf::utils::getAttributeData3(model, attributes, "ROTATION", &rStorage);
+  std::span<const glm::vec3> scales    = tinygltf::utils::getAttributeData3(model, attributes, "SCALE", &sStorage);
 
   std::vector<glm::mat4> matrices(std::max({translations.size(), rotations.size(), scales.size()}));
   for(size_t i = 0; i < matrices.size(); i++)

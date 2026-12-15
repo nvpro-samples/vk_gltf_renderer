@@ -744,13 +744,16 @@ void UiSceneBrowser::ensureElementRegistry()
           bytes += static_cast<long long>(img.width) * img.height * 4;
       return std::string(formatBytes(uint64_t(bytes)).c_str());
     };
-    // An image is deletable only when no texture references it (refcount 0).
+    // An image is deletable only when no texture references it (refcount 0) and it is not the asset thumbnail.
     d.canDelete = [this](int i) {
       ensureElementStats();
-      return i < int(m_imageRefs.size()) && m_imageRefs[i] == 0;
+      return i < int(m_imageRefs.size()) && m_imageRefs[i] == 0 && i != m_scene->getModel().asset.thumbnail;
     };
-    d.deleteDisabledReason = [](int) { return std::string("In use - referenced by a texture"); };
-    d.remove               = [this](int i) {
+    d.deleteDisabledReason = [this](int i) {
+      return std::string(i == m_scene->getModel().asset.thumbnail ? "In use - it is the asset thumbnail" :
+                                                                    "In use - referenced by a texture");
+    };
+    d.remove = [this](int i) {
       m_undoStack->executeCommand(std::make_unique<RemoveImageCommand>(*m_scene, i, m_scene->getModel().images[i]));
       markCachesDirty();
       if(m_selection->getSelection().type == SceneSelection::SelectionType::eImage)
@@ -803,6 +806,41 @@ void UiSceneBrowser::ensureElementRegistry()
     d.rename = [this](int i, const std::string& n) {
       m_undoStack->executeCommand(std::make_unique<RenameSamplerCommand>(*m_scene, i, m_scene->getModel().samplers[i].name, n));
       markCachesDirty();
+    };
+    m_elementTypes.push_back(std::move(d));
+  }
+
+  //------------------------------------------------------------------------------------------------
+  // SHAPES (glTF 2.1) - the top-level implicit shapes. Read-only: the Inspector shows the parameters. A shape
+  // has no placement of its own, so it is not drawn; a node's bounding volume draws it where it is used.
+  //------------------------------------------------------------------------------------------------
+  {
+    ElementTypeDesc d;
+    d.icon     = ICON_MS_CATEGORY;
+    d.singular = "Shape";
+    d.plural   = "Shapes";
+    d.selKind  = SceneSelection::SelectionType::eShape;
+    d.count    = [this] { return int(m_scene->getModel().shapes.size()); };
+    d.name     = [this](int i) {
+      const std::string& n = m_scene->getModel().shapes[i].name;
+      return n.empty() ? ("Shape " + std::to_string(i)) : n;
+    };
+    d.editableName = [this](int i) { return m_scene->getModel().shapes[i].name; };
+    d.select       = [this](int i) { m_selection->selectShape(i); };
+    d.columns.push_back({"Name", 0.0f, false, [this](int i) {
+                           const tinygltf::Shape& s = m_scene->getModel().shapes[i];
+                           ImGui::Text("%s %s", ICON_MS_CATEGORY,
+                                       s.name.empty() ? ("Shape " + std::to_string(i)).c_str() : s.name.c_str());
+                         }});
+    d.columns.push_back(
+        {"Type", 100.0f, false, [this](int i) { ImGui::TextUnformatted(m_scene->getModel().shapes[i].type.c_str()); }});
+    d.columns.push_back({"Used by", 64.0f, true, [this](int i) {
+                           ensureElementStats();
+                           cellRightInt(i < int(m_shapeRefs.size()) ? m_shapeRefs[i] : 0);
+                         }});
+    d.columns[2].sortKey = [this](int i) {
+      ensureElementStats();
+      return double(i < int(m_shapeRefs.size()) ? m_shapeRefs[i] : 0);
     };
     m_elementTypes.push_back(std::move(d));
   }
@@ -864,6 +902,7 @@ void UiSceneBrowser::ensureElementStats()
   m_meshInstances.assign(model.meshes.size(), 0);
   m_materialRefs.assign(model.materials.size(), 0);
   m_samplerRefs.assign(model.samplers.size(), 0);
+  m_shapeRefs.assign(model.shapes.size(), 0);
 
   // Triangles per mesh: sum over its primitives' render primitives, mode-aware (0 for POINTS/LINE*,
   // count-2 for TRIANGLE_STRIP/FAN) so a mesh built from non-triangle primitives doesn't get a
@@ -902,6 +941,11 @@ void UiSceneBrowser::ensureElementStats()
   for(const tinygltf::Texture& t : model.textures)
     if(t.sampler >= 0 && t.sampler < int(m_samplerRefs.size()))
       m_samplerRefs[t.sampler]++;
+
+  // Shape usage: node bounding volumes using each shape.
+  for(const tinygltf::Node& n : model.nodes)
+    if(n.boundingVolume.shape >= 0 && n.boundingVolume.shape < int(m_shapeRefs.size()))
+      m_shapeRefs[n.boundingVolume.shape]++;
 
   // Image refcounts (core + extension sources) and per-material primitive refcounts (delete gate)
   // come from the editor's shared helpers.
@@ -1037,6 +1081,8 @@ int UiSceneBrowser::selectedElementIndex(const ElementTypeDesc& desc) const
         return s.samplerIndex;
       case Sel::eAnimation:
         return s.animationIndex;
+      case Sel::eShape:
+        return s.shapeIndex;
       default:
         return -1;
     }

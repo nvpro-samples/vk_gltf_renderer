@@ -257,7 +257,8 @@ When the path finds light, it adds `throughput × light` to `radiance`.
 flowchart TD
   start(["surfaceDepth less than maxDepth"]) --> bounce["pathTraceOneBounce"]
   bounce -->|eBreak| stop(["end of the path"])
-  bounce -->|"eVolumeContinue or eEarlyContinue"| start
+  bounce -->|eVolumeContinue| start
+  bounce -->|eBounceDone| rr
   bounce -->|eSurfaceHit| shadow{"nextEventValid?"}
   shadow -->|yes| trace["TraceShadow<br/>radiance += contribution × visibility"]
   shadow -->|no| rr
@@ -280,7 +281,7 @@ Each turn does four things:
 - **`eSurfaceHit`**: a normal bounce. Shadow ray, roulette, next turn.
 - **`eBreak`**: the path is finished (sky, unlit surface, shadow-catcher shadow, and so on).
 - **`eVolumeContinue`**: the ray scattered inside a medium ([chapter 15](#15-volumes-inside-glass-and-fog)). No surface bounce is counted.
-- **`eEarlyContinue`**: the ray passed the shadow-catcher ground ([chapter 17](#17-other-branches-of-the-bounce)). No shadow ray.
+- **`eBounceDone`**: the step made the next ray itself and wants no shadow ray -- the shadow catcher's reflection does ([chapter 17](#17-other-branches-of-the-bounce)). Roulette and the depth count still apply, as for any bounce.
 
 An **absorbed** sample is not an `eBreak`: it returns `eSurfaceHit`, so the shadow ray for the sampled light is still traced, and it sets `surfaceDepth` to `maxDepth` ([chapter 13](#134-absorbed-rays)).
 
@@ -988,7 +989,7 @@ A few branches sit off the main flow, each in a function of its own.
 | Branch | What it does |
 |---|---|
 | **Infinite plane** | A ray can hit an optional flat ground. It gets its own material, then is shaded like any surface. |
-| **Shadow catcher** | In this mode the plane shows only the shadows cast on it, for compositing over a photo. Unshadowed rays pass through (`eEarlyContinue`). |
+| **Shadow catcher** | In this mode the plane keeps only what the scene does to the light reaching it: a pair of direct-illumination estimates the pixel divides once they are accumulated. Catching the shadow alone, the camera ray ends there (`eBreak`); asked for the ground's reflection too (`USE_SHADOW_CATCHER == 2`), the plane samples its GGX lobe and the path goes on along it (`eBounceDone`, so no shadow ray of its own). Every other ray passes through the plane. See [shadow_catcher.md](shadow_catcher.md). |
 | **First-hit capture** | On the camera ray, records the hit position and the denoiser guides. See [denoising.md](denoising.md). |
 | **Debug visualization** | Most modes paint a flat color on the camera ray and end the path. Clay keeps shading. Modes: `enum Visualization` in `shaders/shaderio.h`. |
 | **Wireframe** | Camera ray only. Near a triangle edge, the final pixel is blended toward red. |
@@ -996,7 +997,8 @@ A few branches sit off the main flow, each in a function of its own.
 | **Dispersion** | A path reaching dispersive glass without a wavelength picks one at random. It keeps it only if it refracts into the glass. |
 
 > **In the code:** `shadeInfinitePlane`, `captureFirstHit`, `applyDebugVisualization` in
-> `shaders/gltf_pathtrace.slang`; `handleShadowCatcher` in `shaders/pathtrace_functions.h.slang`;
+> `shaders/gltf_pathtrace.slang`; `handleShadowCatcher` and `evalCameraBackground` in
+> `shaders/pathtrace_functions.h.slang`;
 > `bsdf::takeWavelength` for dispersion.
 
 ---
@@ -1023,7 +1025,7 @@ A few branches sit off the main flow, each in a function of its own.
 - **Russian roulette**: randomly stopping dim paths and boosting survivors. See [4.5](#45-russian-roulette).
 - **SER**: shader execution reordering: threads are regrouped by what they hit. See [5.3](#53-two-ways-to-fill-the-payload).
 - **shadow acne**: dark dots from a ray hitting its own starting triangle. See [14.1](#141-the-next-origin-step-off-the-surface).
-- **shadow catcher**: a ground plane showing only cast shadows, for compositing. See [17](#17-other-branches-of-the-bounce).
+- **shadow catcher**: an invisible ground plane that keeps only the cast shadows, for compositing. See [17](#17-other-branches-of-the-bounce) and [shadow_catcher.md](shadow_catcher.md).
 - **shadow ray**: a ray toward a light that only asks whether the way is clear. See [14.2](#142-the-shadow-ray-same-hit-different-job).
 - **throughput**: what later light is multiplied by; it can exceed 1. See [4.2](#42-throughput-what-is-left-of-the-light).
 - **TLAS / BLAS**: top-level instances and bottom-level triangles of the acceleration structure. See [5.1](#51-what-the-hardware-searches-tlas-and-blas).

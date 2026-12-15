@@ -96,6 +96,8 @@
 #include <nvvk/default_structs.hpp>
 #include <nvvk/formats.hpp>
 #include <nvvk/mipmaps.hpp>
+#include "asset_thumbnail.hpp"
+#include <nvvk/helpers.hpp>
 #include "gltf_camera_utils.hpp"
 #include "gltf_version.hpp"
 #include "image_webp_writer.hpp"
@@ -107,6 +109,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include "renderer.hpp"
+#include "gltf_bounding_volume_lines.hpp"
 #include "env_image_loader.hpp"
 #include "gltf_environment_sky.hpp"
 #include "sun_position.hpp"
@@ -193,6 +196,10 @@ GltfRenderer::GltfRenderer(nvutils::ParameterRegistry* paramReg, const nvutils::
   m_settings.add({"uiShowAxis", "Show Axis"}, &m_resources.settings.showAxis, Persist::eYes);
   m_settings.add({"uiShowNodeIcons", "Draw the glyph of every light and camera in the viewport"},
                  &m_resources.settings.showNodeIcons, Persist::eYes);
+  m_settings.add({"uiShowBoundingVolumes", "Draw the glTF 2.1 bounding volumes of the nodes in the viewport, colored by depth"},
+                 &m_resources.settings.showBoundingVolumes, Persist::eYes);
+  m_settings.add({"uiShowSelectedBoundingVolume", "Draw the glTF 2.1 bounding volume of the selected node in the viewport"},
+                 &m_resources.settings.showSelectedBoundingVolume, Persist::eYes);
   m_settings.add({"uiShowStatusBar", "Show the status bar at the bottom of the window"},
                  &m_resources.settings.showStatusBar, Persist::eYes);
   m_settings.add({"uiShowMemStats", "Show Memory Statistics"}, &m_resources.settings.showMemStats, Persist::eYes);
@@ -230,6 +237,10 @@ GltfRenderer::GltfRenderer(nvutils::ParameterRegistry* paramReg, const nvutils::
                  &m_resources.settings.isolateChannel, Persist::eNo, 0, 4);
   m_settings.add({.name = "dbgIsolateSrgb", .help = "Texture Isolate: encode the texture as sRGB (color data)", .callbackSuccess = resetOnChange},
                  &m_resources.settings.isolateSrgb, Persist::eNo);
+  m_settings.add({"thumbnailSize", "Capture Thumbnail: longer side, in pixels, of the glTF 2.1 asset.thumbnail image"},
+                 &m_resources.settings.thumbnailSize, Persist::eYes, 16, int(nvvkgltf::kMaxThumbnailSide));
+  m_settings.add({"thumbnailFormat", "Capture Thumbnail: image format of the glTF 2.1 asset.thumbnail [0: PNG, 1: WebP (default)]"},
+                 &m_resources.settings.thumbnailFormat, Persist::eYes, 0, 1);
   m_settings.add({.name = "saveGlbVersion",
                   .help = "GLB container version written when saving a .glb [0: auto (version loaded, or 3 when the data "
                           "does not fit 4 GiB), 2, 3]"},
@@ -264,10 +275,11 @@ GltfRenderer::GltfRenderer(nvutils::ParameterRegistry* paramReg, const nvutils::
                   .help            = "The infinite plane only catches shadows",
                   .callbackSuccess = [this](const nvutils::ParameterBase* const) { resetFrame(); }},
                  &m_resources.settings.isShadowCatcher, Persist::eNo, true);
-  m_settings.add({.name            = "shadowCatcherDarkness",
-                  .help            = "Shadow catcher: non-physical shadow darkening",
+  m_settings.add({.name = "catcherReflection",
+                  .help = "The shadow catcher also reflects the scene (its metallic/roughness); costs an extra ray per "
+                          "catcher sample",
                   .callbackSuccess = [this](const nvutils::ParameterBase* const) { resetFrame(); }},
-                 &m_resources.settings.shadowCatcherDarkness, Persist::eNo, 0.0f, 1.0f);
+                 &m_resources.settings.catcherReflection, Persist::eNo);
   m_settings.addVector({.name            = "infinitePlaneBaseColor",
                         .help            = "Infinite plane base color",
                         .callbackSuccess = [this](const nvutils::ParameterBase* const) { resetFrame(); }},
@@ -685,15 +697,37 @@ GltfRenderer::GltfRenderer(nvutils::ParameterRegistry* paramReg, const nvutils::
                             LOGW("--uiScreenshot ignored: requires a windowed run (no swapchain in headless mode)\n");
                           }
                         },
-                    .selectSceneNode   = [this](int index) { selectSceneNodeFromScript(index); },
-                    .pickSceneNode     = [this](int index) { pickSceneNodeFromScript(index); },
-                    .selectSceneCamera = [this](int index) { m_sceneSelection.selectCamera(index); },
-                    .selectSceneLight  = [this](int index) { m_sceneSelection.selectLight(index); },
+                    .selectSceneNode = [this](int index) { selectSceneNodeFromScript(index); },
+                    .pickSceneNode   = [this](int index) { pickSceneNodeFromScript(index); },
+                    // Each selects exactly as a click in its list does; a negative index clears instead, which
+                    // is the contract every --select* parameter states (BenchmarkOptions).
+                    .selectSceneCamera =
+                        [this](int index) {
+                          if(index < 0)
+                            clearScriptSelection();
+                          else
+                            m_sceneSelection.selectCamera(index);
+                        },
+                    .selectSceneLight =
+                        [this](int index) {
+                          if(index < 0)
+                            clearScriptSelection();
+                          else
+                            m_sceneSelection.selectLight(index);
+                        },
+                    .selectSceneShape =
+                        [this](int index) {
+                          if(index < 0)
+                            clearScriptSelection();
+                          else
+                            m_sceneSelection.selectShape(index);
+                        },
                     .fitObject =
                         [this]() {
                           if(framingNodeIndex() >= 0)
                             fitCamera(false);
                         },
+                    .captureThumbnail = [this]() { m_thumbnailCapturePending = true; },
                 });
 
   m_sceneSelection.setEventCallback([this](const SceneSelection::Event& event) { handleSelectionEvent(event); });
@@ -958,6 +992,8 @@ void GltfRenderer::onAttach(nvapp::Application* app)
         .depthFormat   = depthFormat,
     };
     m_visualHelpers.init(helperRes);
+    m_boundsOverlay = &m_visualHelpers.overlay.addLayer();
+    m_iconsOverlay  = &m_visualHelpers.overlay.addLayer();  // after the bounds: the glyphs are drawn over them
 
     m_visualHelpers.transform.setOnTransformBegin([this]() {
       if(m_gizmoNodeIndex >= 0 && m_resources.getScene())
@@ -1032,6 +1068,8 @@ void GltfRenderer::onDetach()
   vkDeviceWaitIdle(m_device);
   m_thumbnailCache.clear();  // release ImGui thumbnail descriptor sets while idle
   m_visualHelpers.deinit();
+  m_boundsOverlay = nullptr;  // the layers went with the overlay
+  m_iconsOverlay  = nullptr;
   m_pathTracer.onDetach(m_resources);
   m_rasterizer.onDetach(m_resources);
   destroyResources();
@@ -1268,15 +1306,68 @@ void GltfRenderer::onPostRender()
 {
   if(m_stillSave)
     finishStillRender();
-  if(m_sampleCapture.pending.empty() || !m_app)
+  if(!m_app)
     return;
-  saveViewportImage(m_sampleCapture.pending);
-  m_sampleCapture.pending.clear();
+  if(!m_sampleCapture.pending.empty())
+  {
+    saveViewportImage(m_sampleCapture.pending);
+    m_sampleCapture.pending.clear();
+  }
+  if(!m_viewportSavePending.empty())  // File > Save Image: this frame was drawn without the glyphs
+  {
+    if(saveViewportImage(m_viewportSavePending) != VK_SUCCESS)
+      notify("Could not save image: " + nvutils::utf8FromPath(m_viewportSavePending), true);
+    m_viewportSavePending.clear();
+  }
+  if(m_thumbnailCapturePending)
+  {
+    m_thumbnailCapturePending = false;
+    captureThumbnail();
+  }
+}
+
+// The viewport as the glTF 2.1 asset.thumbnail. The image is appended and made the thumbnail through the editor, so
+// it is undoable, shows in Asset Info at once, and is written by the next save like any image; findGltf21Feature then
+// makes that save a glTF 2.1 file (the save prompt that already exists asks first). The image it replaces stays in
+// the model, since undo brings it back and a texture may use it: delete it in Elements > Images if it is not needed.
+void GltfRenderer::captureThumbnail()
+{
+  nvvkgltf::Scene* scene = m_resources.getScene();
+  if(!m_app || !scene || !scene->valid())
+    return;
+
+  const VkExtent2D     size = m_resources.gBuffers.getSize();
+  std::vector<uint8_t> rgba;
+  if(nvvk::readbackImageToRgba8(m_app->getDevice(), m_app->getPhysicalDevice(), m_app->getCommandPool(),
+                                m_app->getQueue(0).queue, m_resources.gBuffers.getColorImage(Resources::eImgTonemapped), size, rgba)
+     != VK_SUCCESS)
+  {
+    notify("Could not capture the thumbnail: the viewport could not be read", true);
+    return;
+  }
+
+  nvvkgltf::EncodedImage encoded;
+  if(!nvvkgltf::encodeThumbnail(rgba.data(), size.width, size.height, uint32_t(m_resources.settings.thumbnailSize),
+                                nvvkgltf::ThumbnailFormat(m_resources.settings.thumbnailFormat), encoded))
+  {
+    notify("Could not capture the thumbnail: encoding failed", true);
+    return;
+  }
+
+  tinygltf::Image image;
+  image.name         = "thumbnail";
+  image.mimeType     = encoded.mimeType;
+  image.image        = std::move(encoded.bytes);
+  image.as_is        = true;  // the encoded file, not decoded pixels (see the image writer in Scene::save)
+  const int previous = scene->editor().setThumbnail(std::move(image));
+  m_undoStack.pushExecuted(std::make_unique<SetThumbnailCommand>(*scene, previous));
+  notify("Thumbnail captured", false);
 }
 
 // One rule for every way the viewport is saved (File > Save Image, --output, --outputSamples, the
 // benchmark screenshot): a .hdr file gets the linear rendered image (.webp is written lossless), so it can be measured; any
-// other extension gets what the screen shows.
+// other extension gets what the viewport shows: the grid, the gizmo and the bounding volumes, but not the glyphs of the
+// lights and cameras (nodeIconsShown), which are notes on the screen like the ImGui overlays.
 VkResult GltfRenderer::saveViewportImage(const std::filesystem::path& filename)
 {
   const Resources::ImageType imageType =
@@ -1702,16 +1793,15 @@ void GltfRenderer::onRender(VkCommandBuffer cmd)
             | ((m_resources.settings.envSystem == shaderio::EnvSystem::eNone) ? shaderio::eSceneUseNoEnvironment : 0)
             | (m_resources.settings.useInfinitePlane ? shaderio::eSceneUseInfinitePlane : 0)
             | ((m_resources.settings.useInfinitePlane && m_resources.settings.isShadowCatcher) ? shaderio::eSceneInfinitePlaneShadowCatcher : 0),
-        .envRotation               = {envRot.x, envRot.y, envRot.z, envRot.w},
-        .envBlur                   = m_resources.settings.hdrBlur,
-        .envIntensity              = m_resources.settings.envIntensity(),
-        .backgroundColor           = m_resources.settings.solidBackgroundColor,
-        .visualization             = m_resources.settings.activeVisualization(),
-        .infinitePlaneDistance     = m_resources.settings.infinitePlaneDistance,
-        .infinitePlaneBaseColor    = m_resources.settings.infinitePlaneBaseColor,
-        .infinitePlaneMetallic     = m_resources.settings.infinitePlaneMetallic,
-        .infinitePlaneRoughness    = m_resources.settings.infinitePlaneRoughness,
-        .shadowCatcherDarkenAmount = std::max(m_resources.settings.shadowCatcherDarkness, 0.0f),
+        .envRotation            = {envRot.x, envRot.y, envRot.z, envRot.w},
+        .envBlur                = m_resources.settings.hdrBlur,
+        .envIntensity           = m_resources.settings.envIntensity(),
+        .backgroundColor        = m_resources.settings.solidBackgroundColor,
+        .visualization          = m_resources.settings.activeVisualization(),
+        .infinitePlaneDistance  = m_resources.settings.infinitePlaneDistance,
+        .infinitePlaneBaseColor = m_resources.settings.infinitePlaneBaseColor,
+        .infinitePlaneMetallic  = m_resources.settings.infinitePlaneMetallic,
+        .infinitePlaneRoughness = m_resources.settings.infinitePlaneRoughness,
         // Only the physical sky has a disk to draw; a null pointer is how every other environment
         // tells the background passes there is nothing to add. Declaration order matters here --
         // these sit before envSkyType in SceneFrameInfo.
@@ -3298,9 +3388,73 @@ void GltfRenderer::silhouette(VkCommandBuffer cmd)
 }
 
 //--------------------------------------------------------------------------------------------------
-// Render visual helpers (grid + transform gizmo) onto the tonemapped image
+// Feed the bounding volume overlay layer: the wireframes are built on the CPU only when the scene, its node
+// transforms or its shapes changed, and copied to the GPU then; every other frame draws the stored list.
+void GltfRenderer::updateBoundingVolumeLines()
+{
+  if(m_boundsOverlay == nullptr)
+    return;
+  const nvvkgltf::Scene* scene = m_resources.getScene();
+  const bool             all   = m_resources.settings.showBoundingVolumes;
+  // The selected node's volume follows the selection, however it was selected (list or viewport click).
+  const int selectedNode = m_resources.settings.showSelectedBoundingVolume ? framingNodeIndex() : -1;  // a camera or light: its node
+  const bool show          = (all || selectedNode >= 0) && scene && scene->valid();
+  m_boundsOverlay->visible = show;
+  if(!show)
+    return;
+
+  const tinygltf::Model& model = scene->getModel();
+  const BoundsLinesKey   key{
+      all ? -1 : selectedNode, all, scene, scene->getNodeTransformRevision(), model.nodes.size(), model.shapes.size(),
+      scene->getCurrentScene()};
+  if(key == m_boundsLinesKey)
+    return;
+  m_boundsLinesKey = key;
+
+  // All volumes, or just the selected node's, as many as the overlay draws.
+  const std::unordered_set<int> only{selectedNode};
+  bool                          truncated = false;
+  OverlayList&                  list      = m_boundsOverlay->list;
+  list.clear();
+  list.setStyle({.width = 1.5F, .hiddenAlpha = 0.25F});  // x-ray: a line behind geometry stays faintly visible
+  nvvkgltf::buildBoundingVolumeLines(list, model, scene->getCurrentScene(), uint32_t(OverlayVk::kMaxDraws),
+                                     all ? nullptr : &only, &truncated);
+  if(truncated)  // the list is rebuilt only when something changed, so this is logged once, not every frame
+    LOGW("Bounding volume overlay: too many volumes to draw, showing the first ones of this scene\n");
+}
+
+//--------------------------------------------------------------------------------------------------
+// The glyphs of the lights and cameras are shown when there is a scene, and not in presentation mode or while a still
+// renders. The one place that decides it, so that what is drawn and what can be clicked agree.
+bool GltfRenderer::nodeIconsShown()
+{
+  return m_iconsOverlay != nullptr && hasValidScene() && !m_presentation.isActive() && !m_still.active()
+         && m_viewportSavePending.empty() && !m_thumbnailCapturePending;
+}
+
+// Feed the glyph overlay layer: what the glyphs are made of is gathered every frame, a few numbers per glyph, and the
+// list is rebuilt and copied to the GPU only when it differs. The GPU keeps the glyphs at their size on the screen,
+// so a camera move costs nothing here.
+// The selected one is always shown, even when the glyphs are switched off.
+void GltfRenderer::updateNodeIcons()
+{
+  if(m_iconsOverlay == nullptr)
+    return;
+  m_iconsOverlay->visible = nodeIconsShown();
+  if(!m_iconsOverlay->visible)
+    return;
+  m_nodeIcons.update(m_iconsOverlay->list, NodeIcons::Request{.scene        = m_resources.getScene(),
+                                                              .selectedNode = framingNodeIndex(),
+                                                              .showAll      = m_resources.settings.showNodeIcons});
+}
+
+//--------------------------------------------------------------------------------------------------
+// Render visual helpers (grid + transform gizmo + bounding volumes + node glyphs) onto the tonemapped image
 void GltfRenderer::renderVisualHelpers(VkCommandBuffer cmd)
 {
+  updateBoundingVolumeLines();
+  updateNodeIcons();
+  m_visualHelpers.overlay.pixelScale = m_viewportPixelScale;
   // Sync grid and snap settings to visual helpers
   m_visualHelpers.grid.setVisible(m_resources.settings.showGrid);
   m_visualHelpers.grid.style().baseUnit = m_resources.settings.gridUnit;
@@ -3315,6 +3469,7 @@ void GltfRenderer::renderVisualHelpers(VkCommandBuffer cmd)
     return;
 
   NVVK_DBG_SCOPE(cmd);
+  auto timerSection = m_profilerGpuTimer.cmdFrameSection(cmd, __FUNCTION__);  // grid, overlay layers, transform gizmo
 
   const VkExtent2D size = m_resources.gBuffers.getSize();
   glm::vec2        viewportSize(static_cast<float>(size.width), static_cast<float>(size.height));
@@ -3591,6 +3746,9 @@ void GltfRenderer::wireSceneToUi()
   host.pickImageFile    = [this] { return pickImageFile(); };
   host.textureThumbnail = [this](int i) { return thumbnailForTexture(i); };
   host.notify           = [this](const std::string& msg, bool err) { notify(msg, err); };
+  host.captureThumbnail = [this] { m_thumbnailCapturePending = true; };  // taken after the frame about to render
+  host.thumbnailSize    = &m_resources.settings.thumbnailSize;
+  host.thumbnailFormat  = &m_resources.settings.thumbnailFormat;
   const auto isIsolated = [this](int material, const nvvkgltf::TextureBinding& binding) {
     const Settings& s = m_resources.settings;
     return s.isolating() && s.isolateMaterial == material && s.isolateBinding == binding;
@@ -3761,6 +3919,7 @@ void GltfRenderer::createSceneFromDescriptor(const std::filesystem::path& descri
 void GltfRenderer::cleanupScene()
 {
   m_pendingVersionSave = {};  // a waiting "Save as 2.1" belongs to the scene being replaced
+  m_boundsLinesKey     = {};  // a new scene can land at this one's address: never reuse its overlay lines
   m_undoStack.clear();
   // Drop any renderer-side state tied to the outgoing Scene BEFORE the unique_ptr is reset.
   // The heap allocator is free to hand the same address back to the next Scene instance, so
@@ -4401,6 +4560,15 @@ void GltfRenderer::resetFrame()
   m_resources.frameCount = -1;
 }
 
+// Drop what a script parameter selected. clearSelection() emits no event, so the render-node set the previous
+// selection left behind has to go explicitly, or a cleared selection keeps its geometry highlight.
+void GltfRenderer::clearScriptSelection()
+{
+  m_sceneSelection.clearSelection();
+  m_resources.selectedRenderNodes.clear();
+  resetFrame();
+}
+
 // Select a scene-graph node by index from a script parameter (--selectNode). The index is a glTF node
 // index, exactly as shown in the Scene Browser tree. This routes through the shared SceneSelection so the
 // Scene Browser highlight, the Inspector contents, and the render-node selection set all update precisely
@@ -4423,9 +4591,7 @@ void GltfRenderer::selectSceneNodeFromScript(int nodeIndex)
     {
       LOGW("--selectNode %d ignored: scene has %d node(s)\n", nodeIndex, count);
     }
-    // clearSelection() does not emit an event, so drop the render-node set explicitly.
-    m_sceneSelection.clearSelection();
-    m_resources.selectedRenderNodes.clear();
+    clearScriptSelection();
   }
   resetFrame();
 }

@@ -248,6 +248,7 @@ void PathTracer::onDetach(Resources& resources)
   resources.allocator.destroyBuffer(m_sbtBuffer);
   resources.allocator.destroyBuffer(m_depthCopyBuffer);
   resources.allocator.destroyBuffer(m_cameraMediumBuffer);
+  resources.allocator.destroyBuffer(m_shadowCatcherBuffer);
   m_depthStaging.deinit();
 
 #if defined(USE_DLSS)
@@ -373,7 +374,7 @@ PathTracer::TabSettings PathTracer::tabSettings(SettingsTab tab, const Resources
       {
         shown.add(&resources.settings.isShadowCatcher);
         if(resources.settings.isShadowCatcher)
-          shown.add(&resources.settings.shadowCatcherDarkness);
+          shown.add(&resources.settings.catcherReflection);
         shown.add(&resources.settings.infinitePlaneBaseColor);
         shown.add(&resources.settings.infinitePlaneMetallic);
         shown.add(&resources.settings.infinitePlaneRoughness);
@@ -673,6 +674,10 @@ bool PathTracer::uiLensTab(Resources& resources, float apertureMax)
   if(resources.settings.useInfinitePlane)
   {
     changed |= PE::Checkbox("Shadow Catcher", (bool*)&resources.settings.isShadowCatcher);
+    if(resources.settings.isShadowCatcher)
+      changed |= PE::Checkbox("Catcher Reflections", (bool*)&resources.settings.catcherReflection,
+                              "The ground also reflects the scene, using its metallic and roughness below. "
+                              "Costs an extra ray per catcher sample.");
     const float extentY =
         (resources.getScene() && resources.getScene()->valid()) ? resources.getScene()->getSceneBounds().extents().y : 10.0f;
     if(PE::treeNode("Infinite Plane Settings"))
@@ -683,12 +688,6 @@ bool PathTracer::uiLensTab(Resources& resources, float apertureMax)
                                            "Infinite-plane base color (shown/edited in linear; swatch/wheel perceptual).");
       changed |= PE::SliderFloat("Metallic", &resources.settings.infinitePlaneMetallic, 0.0f, 1.0f);
       changed |= PE::SliderFloat("Roughness", &resources.settings.infinitePlaneRoughness, 0.0f, 1.0f);
-      if(resources.settings.isShadowCatcher)
-      {
-        changed |= PE::SliderFloat("Shadow Darkness", &resources.settings.shadowCatcherDarkness, 0.0f, 1.0f, "%.2f",
-                                   ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_NoRoundToFormat,
-                                   "Non-physical: 0=default, 1=deeper shadows");
-      }
       PE::treePop();
     }
   }
@@ -949,8 +948,9 @@ PathTracer::PendingCompileWork PathTracer::getPendingCompileWork(const Resources
   std::lock_guard<std::mutex> lock(m_compileMutex);
   const VkPipeline            live = (m_renderTechnique == RenderTechnique::RayQuery) ? m_rqPipeline : m_rtxPipeline;
   return {
-      .recompile       = !wanted.sameShader(m_compiled),
-      .stalePipeline   = useSER != m_pipelineUseSER || wanted.dlssTransparency != m_compiled.dlssTransparency,
+      .recompile     = !wanted.sameShader(m_compiled),
+      .stalePipeline = useSER != m_pipelineUseSER || wanted.dlssTransparency != m_compiled.dlssTransparency
+                       || wanted.shadowCatcher != m_compiled.shadowCatcher || wanted.catcherLightSamples != m_compiled.catcherLightSamples,
       .missingPipeline = live == VK_NULL_HANDLE,
   };
 }
@@ -987,23 +987,25 @@ void PathTracer::ensureShadersAndPipelines(Resources& resources)
     work = getPendingCompileWork(resources);
   }
 
-  // SER (--ptUseSER / the UI checkbox) and the DLSS transparency mode (--dlssTransparency / the
-  // UI combo) are pipeline specialization constants, not shader macros, so they need no recompile --
-  // only the pipelines built with the old values have to go. The SBT is generated from the RTX
-  // pipeline, so it goes with it.
+  // SER (--ptUseSER / the UI checkbox), the DLSS transparency mode (--dlssTransparency / the UI
+  // combo) and the shadow catcher are pipeline specialization constants, not shader macros, so a
+  // change to any of them needs no recompile -- only the pipelines built with the old values have
+  // to go. The SBT is generated from the RTX pipeline, so it goes with it.
   if(work.stalePipeline)
   {
     // SYNC NOTE: pipelines may still be in use by the previous frame.
     NVVK_CHECK(vkQueueWaitIdle(resources.app->getQueue(0).queue));
-    const int wantDlssTransparency = makeVariantKey(resources).dlssTransparency;
+    const VariantKey wantedKey = makeVariantKey(resources);
     {
       std::lock_guard<std::mutex> lock(m_compileMutex);
       vkDestroyPipeline(m_device, m_rqPipeline, nullptr);
       vkDestroyPipeline(m_device, m_rtxPipeline, nullptr);
-      m_rqPipeline                = VK_NULL_HANDLE;
-      m_rtxPipeline               = VK_NULL_HANDLE;
-      m_pipelineUseSER            = m_useSER;
-      m_compiled.dlssTransparency = wantDlssTransparency;
+      m_rqPipeline                   = VK_NULL_HANDLE;
+      m_rtxPipeline                  = VK_NULL_HANDLE;
+      m_pipelineUseSER               = m_useSER;
+      m_compiled.dlssTransparency    = wantedKey.dlssTransparency;
+      m_compiled.shadowCatcher       = wantedKey.shadowCatcher;
+      m_compiled.catcherLightSamples = wantedKey.catcherLightSamples;
       resources.allocator.destroyBuffer(m_sbtBuffer);
       m_sbtBuffer  = {};
       m_sbtRegions = {};
@@ -1454,8 +1456,21 @@ void PathTracer::createPipeline(Resources& resources)
 void PathTracer::createRqPipeline(Resources& /*resources*/)
 {
   SCOPED_TIMER(__FUNCTION__);
-  VkPipeline rqPipeline = buildRqPipeline(
-      {.module = m_shaderModule, .useSER = m_useSER, .dlssTransparency = currentDlssTransparency(), .label = "RQ"});
+  // The catcher the live module was compiled for, not the setting: this runs on the compile worker,
+  // and ensureShadersAndPipelines has already published the wanted value under the mutex.
+  int shadowCatcher       = 0;
+  int catcherLightSamples = 1;
+  {
+    std::lock_guard<std::mutex> lock(m_compileMutex);
+    shadowCatcher       = m_compiled.shadowCatcher;
+    catcherLightSamples = m_compiled.catcherLightSamples;
+  }
+  VkPipeline rqPipeline = buildRqPipeline({.module              = m_shaderModule,
+                                           .useSER              = m_useSER,
+                                           .dlssTransparency    = currentDlssTransparency(),
+                                           .shadowCatcher       = shadowCatcher,
+                                           .catcherLightSamples = catcherLightSamples,
+                                           .label               = "RQ"});
   {
     std::lock_guard<std::mutex> lock(m_compileMutex);
     m_rqPipeline = rqPipeline;
@@ -1483,6 +1498,8 @@ VkPipeline PathTracer::buildRqPipeline(const PipelineBuildInfo& info) const
 #else
   (void)info.dlssTransparency;
 #endif
+  specialization.add(2, int32_t(info.shadowCatcher));        // USE_SHADOW_CATCHER
+  specialization.add(3, int32_t(info.catcherLightSamples));  // CATCHER_LIGHT_SAMPLES
 
   VkPipelineShaderStageCreateInfo shaderStage{
       .sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -1580,8 +1597,19 @@ void PathTracer::createRtxPipeline(Resources& resources)
     m_rtxPipeline = VK_NULL_HANDLE;
   }
 
-  const RtxBuild build = buildRtxPipeline(
-      resources, {.module = m_shaderModule, .useSER = m_useSER, .dlssTransparency = currentDlssTransparency(), .label = "RTX"});
+  int shadowCatcher       = 0;  // as in createRqPipeline: the live module's value, read under the mutex
+  int catcherLightSamples = 1;
+  {
+    std::lock_guard<std::mutex> lock(m_compileMutex);
+    shadowCatcher       = m_compiled.shadowCatcher;
+    catcherLightSamples = m_compiled.catcherLightSamples;
+  }
+  const RtxBuild build = buildRtxPipeline(resources, {.module              = m_shaderModule,
+                                                      .useSER              = m_useSER,
+                                                      .dlssTransparency    = currentDlssTransparency(),
+                                                      .shadowCatcher       = shadowCatcher,
+                                                      .catcherLightSamples = catcherLightSamples,
+                                                      .label               = "RTX"});
 
   std::lock_guard<std::mutex> lock(m_compileMutex);
   resources.allocator.destroyBuffer(m_sbtBuffer);
@@ -1684,6 +1712,8 @@ PathTracer::RtxBuild PathTracer::buildRtxPipeline(Resources& resources, const Pi
 #else
   (void)info.dlssTransparency;
 #endif
+  specialization.add(2, int32_t(info.shadowCatcher));        // USE_SHADOW_CATCHER
+  specialization.add(3, int32_t(info.catcherLightSamples));  // CATCHER_LIGHT_SAMPLES
   stages[eRaygen].pSpecializationInfo = specialization.getSpecializationInfo();
 
 
@@ -2052,7 +2082,72 @@ PathTracer::VariantKey PathTracer::wantedVariantKey(const Resources& resources) 
 #else
       0,
 #endif
+      currentShadowCatcher(resources),
+      currentCatcherLightSamples(resources),
   };
+}
+
+//--------------------------------------------------------------------------------------------------
+// The shadow catcher is a pipeline specialization constant: the path tracer carries no per-pixel
+// catcher state, and allocates no buffer for it, unless the infinite plane is one. Three states,
+// so that a catcher without reflections keeps the extra ray out of the compiled shader entirely:
+// 0 = no catcher, 1 = the shadow alone, 2 = the shadow and the ground's reflection.
+int PathTracer::currentShadowCatcher(const Resources& resources)
+{
+  if(!resources.settings.useInfinitePlane || !resources.settings.isShadowCatcher)
+    return 0;
+  return resources.settings.catcherReflection ? 2 : 1;
+}
+
+//--------------------------------------------------------------------------------------------------
+// The catcher's ratio needs a few paired light samples before it means anything: one makes it 0 or
+// 1 and nothing between, which composes as a black speck on an opaque matte. An accumulated render
+// gets them from its own samples. A frame DLSS renders traces a single path per pixel and starts
+// over every frame, so there the catcher hit pairs several, and only there: a second shadow ray in
+// the compiled shader costs the whole launch about a tenth of its throughput whether it runs or
+// not, which is why this is a specialization constant and not a loop bound from the push constant.
+static constexpr int kCatcherLightSamplesDlss = 4;
+
+int PathTracer::currentCatcherLightSamples(const Resources& resources) const
+{
+  if(currentShadowCatcher(resources) == 0)
+    return 1;
+  return isDlssEnabled() ? kCatcherLightSamplesDlss : 1;
+}
+
+//--------------------------------------------------------------------------------------------------
+// One ShadowCatcherPixel per pixel of the traced region. Nothing clears it: the first frame after
+// any reset replaces every entry instead of weighting it (processPixel's replaceAccum), which is
+// the same rule the result image follows. The buffer only grows, so a render size that comes back
+// -- DLSS and an accumulated render alternate in some modes -- reuses it.
+VkDeviceAddress PathTracer::updateShadowCatcherBuffer(Resources& resources, VkExtent2D renderSize)
+{
+  if(currentShadowCatcher(resources) == 0)
+  {
+    if(m_shadowCatcherBuffer.buffer != VK_NULL_HANDLE)
+    {
+      // The frames in flight may still read it, so the application frees it behind them.
+      nvvk::ResourceAllocator* allocator = &resources.allocator;
+      nvvk::Buffer             retired   = m_shadowCatcherBuffer;
+      resources.app->submitResourceFree([allocator, retired]() mutable { allocator->destroyBuffer(retired); });
+      m_shadowCatcherBuffer = {};
+    }
+    return 0;
+  }
+
+  const VkDeviceSize bytes = VkDeviceSize(renderSize.width) * renderSize.height * sizeof(shaderio::ShadowCatcherPixel);
+  if(m_shadowCatcherBuffer.buffer == VK_NULL_HANDLE || m_shadowCatcherBuffer.bufferSize < bytes)
+  {
+    if(m_shadowCatcherBuffer.buffer != VK_NULL_HANDLE)
+    {
+      NVVK_CHECK(vkDeviceWaitIdle(resources.allocator.getDevice()));  // the frames in flight read the old one
+      resources.allocator.destroyBuffer(m_shadowCatcherBuffer);
+    }
+    NVVK_CHECK(resources.allocator.createBuffer(
+        m_shadowCatcherBuffer, bytes, VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT));
+    NVVK_DBG_NAME(m_shadowCatcherBuffer.buffer);
+  }
+  return m_shadowCatcherBuffer.address;
 }
 
 std::string PathTracer::VariantKey::shaderDiff(const VariantKey& to) const
@@ -2396,9 +2491,11 @@ void PathTracer::runPrefetch(Resources& resources, RenderTechnique technique)
 // One prefetched variant's pipeline for `technique`, into its cache entry
 void PathTracer::buildPrefetchPipeline(Resources& resources, RenderTechnique technique, VariantCacheEntry& entry) const
 {
-  const PipelineBuildInfo info{.module           = entry.shaderModule,
-                               .useSER           = entry.useSER,
-                               .dlssTransparency = entry.key.dlssTransparency,
+  const PipelineBuildInfo info{.module              = entry.shaderModule,
+                               .useSER              = entry.useSER,
+                               .dlssTransparency    = entry.key.dlssTransparency,
+                               .shadowCatcher       = entry.key.shadowCatcher,
+                               .catcherLightSamples = entry.key.catcherLightSamples,
                                .label = technique == RenderTechnique::RayQuery ? "RQ (prefetch)" : "RTX (prefetch)"};
   if(technique == RenderTechnique::RayQuery)
   {
@@ -2823,14 +2920,18 @@ shaderio::PathtracePushConstant PathTracer::setupPushConstant(VkCommandBuffer cm
   int frameCount = resources.frameCount;
 
   // Handle frame reset detection (needed for both adaptive and non-adaptive modes). The first frame
-  // after DLSS's starts over too: DLSS's denoised image is no sample of the accumulation.
-  if(resources.frameCount == 0 || m_takeover)
+  // after a DLSS frame starts over too: DLSS's denoised image is no sample of the accumulation, and the
+  // per-pixel buffers (shadow catcher) were indexed at DLSS's render size. That frame is the takeover,
+  // or any frame where an accumulation denoiser turned on while DLSS ran.
+  const bool useDlss = getEffectiveDlssEnabled(resources);
+  if(resources.frameCount == 0 || m_takeover || (m_prevFrameDlss && !useDlss))
   {
     // Reset sample counter when scene/camera changes. Resources' copy too: what runs before
     // updateStatistics() this frame (the OptiX denoiser) must not see the previous accumulation's count.
     m_totalSamplesAccumulated    = 0;
     resources.accumulatedSamples = 0;
   }
+  m_prevFrameDlss = useDlss;
 
   // Adjust focal distance if auto-focus is enabled
   if(m_autoFocus)
@@ -2845,7 +2946,6 @@ shaderio::PathtracePushConstant PathTracer::setupPushConstant(VkCommandBuffer cm
   // Samples per frame: the setting (ptSamples), Auto SPP's count, or 1 with DLSS
   int samplesPerFrame = m_adaptiveSampling ? m_adaptiveSamples : m_pushConst.numSamples;
 #if defined(USE_DLSS)
-  const bool useDlss = getEffectiveDlssEnabled(resources);
   if(useDlss)
     samplesPerFrame = 1;
 
@@ -2926,6 +3026,9 @@ shaderio::PathtracePushConstant PathTracer::setupPushConstant(VkCommandBuffer cm
     causticsCompiled = m_compiled.caustics;  // The live module has the photon entry points
   }
   m_pushConst.caustics = m_caustics.cmdPrepare(cmd, resources, renderingSize, causticsCompiled);
+
+  // Shadow catcher: the pair of sums its ratio is formed from, one entry per pixel
+  m_pushConst.shadowCatcher = (shaderio::ShadowCatcherPixel*)updateShadowCatcherBuffer(resources, renderingSize);
 
   // #DLSS instance motion vectors: previous-frame render-node transforms (snapshotted at frame start
   // in GltfRenderer::onRender, only on frames where transforms actually changed). Bound only when DLSS

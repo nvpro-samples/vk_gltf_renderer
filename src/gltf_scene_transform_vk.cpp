@@ -26,6 +26,7 @@
 //
 
 #include "gltf_scene_transform_vk.hpp"
+#include <volk.h>
 
 #include <cassert>
 #include <cstdint>

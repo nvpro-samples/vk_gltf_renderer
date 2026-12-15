@@ -25,6 +25,7 @@
 //
 
 #include "ui_inspector.hpp"
+#include <fmt/format.h>
 #include "ui_xmp.hpp"
 #include "gltf_environment_sky.hpp"
 #include "undo_redo.hpp"
@@ -40,6 +41,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -545,6 +547,10 @@ void UiInspector::setScene(nvvkgltf::Scene* scene)
 {
   m_scene         = scene;
   m_subtreeBounds = {};
+  // A drag still pending belongs to the scene being replaced (its undo stack is cleared with it).
+  m_boundingVolumeEdit = {};
+  m_shapeEdit          = {};
+  m_shapeUsers         = {};
 
   if(!scene)
   {
@@ -575,6 +581,15 @@ void UiInspector::refreshTextureNames()
 
 void UiInspector::render(bool* show, bool isBusy)
 {
+  // A volume edit still pending after a frame that did not draw its section (the selection moved to something without
+  // a volume, or the Inspector closed) is its own undo step, closed now so that undo can reverse it at once.
+  if(m_scene && !isBusy && m_boundingVolumeEdit.active && !m_boundingVolumeSectionShown)
+    finishBoundingVolumeEdit();
+  m_boundingVolumeSectionShown = false;
+  if(m_scene && !isBusy && m_shapeEdit.active && !m_shapeSectionShown)
+    finishShapeEdit();
+  m_shapeSectionShown = false;
+
   if(show && !*show)
     return;
 
@@ -646,6 +661,10 @@ void UiInspector::render(bool* show, bool isBusy)
 
       case SceneSelection::SelectionType::eAnimation:
         renderAnimationProperties(sel.animationIndex);
+        break;
+
+      case SceneSelection::SelectionType::eShape:
+        renderShapeProperties(sel.shapeIndex);
         break;
 
       default:
@@ -775,7 +794,6 @@ void UiInspector::renderNodeProperties(int nodeIdx)
   const tinygltf::Node& node = model.nodes[nodeIdx];
 
   ImGui::Text("%s Node[%d]: %s", ICON_MS_CATEGORY, nodeIdx, node.name.c_str());
-  renderOpenReferenceButton(nodeIdx);
 
   // XMP button
   std::string popupId = "inspector_node_xmp_" + std::to_string(nodeIdx);
@@ -784,29 +802,42 @@ void UiInspector::renderNodeProperties(int nodeIdx)
 
   ImGui::Separator();
 
+  renderClickedPart(nodeIdx);
+  renderNodeBody(nodeIdx);
+  renderNodeAttachments(nodeIdx);
+}
+
+// What a node shows, on a Node selection and inside the NODE section of a primitive selection: the read-only
+// notice, visibility, then Transform, Bounding volume, Node extensions and Relationships as trees.
+void UiInspector::renderNodeBody(int nodeIdx)
+{
   // glTF 2.1: nodes merged in from a referenced external asset are read-only.
   const bool readOnly = m_scene->isNodeReadOnly(nodeIdx);
   if(readOnly)
     ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s Referenced asset (read-only)", ICON_MS_LOCK);
-
-  renderClickedPart(nodeIdx);
+  renderOpenReferenceButton(nodeIdx);
 
   ImGui::BeginDisabled(readOnly);
   renderNodeVisible(nodeIdx);
-  if(ImGui::CollapsingHeader("TRANSFORM", ImGuiTreeNodeFlags_DefaultOpen))
+  if(ImGui::TreeNodeEx("Transform##node_transform", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth))
+  {
     renderTransformSection(nodeIdx);
+    ImGui::TreePop();
+  }
+  renderBoundingVolumeSection(nodeIdx);
+  if(ImGui::TreeNodeEx("Node extensions##node_ext", ImGuiTreeNodeFlags_SpanAvailWidth))
+  {
+    renderNodeExtensions(nodeIdx);
+    ImGui::TreePop();
+  }
   ImGui::EndDisabled();
-
-  renderNodeAttachments(nodeIdx);
 
   // Pure navigation (jump links), not an edit -- stays clickable on a read-only node.
-  if(ImGui::CollapsingHeader("RELATIONSHIPS", ImGuiTreeNodeFlags_DefaultOpen))
+  if(ImGui::TreeNodeEx("Relationships##node_rel", ImGuiTreeNodeFlags_SpanAvailWidth))
+  {
     renderNodeRelationships(nodeIdx);
-
-  ImGui::BeginDisabled(readOnly);
-  if(ImGui::CollapsingHeader("NODE EXTENSIONS"))
-    renderNodeExtensions(nodeIdx);
-  ImGui::EndDisabled();
+    ImGui::TreePop();
+  }
 }
 
 //==================================================================================================
@@ -946,6 +977,9 @@ bool UiInspector::elementLink(const char* label, SceneSelection::SelectionType k
       case SceneSelection::SelectionType::eAnimation:
         m_selection->selectAnimation(index);
         break;
+      case SceneSelection::SelectionType::eShape:
+        m_selection->selectShape(index);
+        break;
       default:
         break;
     }
@@ -1010,6 +1044,10 @@ std::string UiInspector::elementRefLabel(SceneSelection::SelectionType kind, int
       icon = ICON_MS_MOVIE;
       if(index < int(model.animations.size()))
         name = model.animations[index].name;
+      break;
+    case SceneSelection::SelectionType::eShape:
+      icon = ICON_MS_CATEGORY;
+      name = "Shape " + std::to_string(index);
       break;
     default:
       break;
@@ -1135,6 +1173,399 @@ void UiInspector::renderNodeVisible(int nodeIdx)
       m_undoStack->executeCommand(std::make_unique<SetNodeVisibleCommand>(*m_scene, nodeIdx, visible));
     PE::end();
   }
+}
+
+//==================================================================================================
+// BOUNDING VOLUME (glTF 2.1 node.boundingVolume)
+//==================================================================================================
+
+namespace {
+
+// The spec prohibits degenerate shapes: sizes, radii and heights are positive.
+constexpr float kMinShapeSize = 1e-4F;
+
+// The shape types of the glTF 2.1 draft, in the order the specification lists them. The first
+// kBoundingVolumeShapeTypes of them are the ones core glTF 2.1 allows for a node's bounding volume; the rest
+// exist for the extensions that reference shapes.
+constexpr const char* kShapeTypeNames[] = {"box", "sphere", "capsule", "cylinder", "plane", "convexMesh", "mesh"};
+constexpr int         kBoundingVolumeShapeTypes = 2;
+static_assert(std::string_view(kShapeTypeNames[0]) == "box" && std::string_view(kShapeTypeNames[1]) == "sphere",
+              "the bounding volume combo offers the first entries of this list");
+
+// Where `type` sits in kShapeTypeNames, or -1 for a type this version does not know.
+int shapeTypeIndex(const std::string& type)
+{
+  for(int i = 0; i < IM_ARRAYSIZE(kShapeTypeNames); ++i)
+    if(type == kShapeTypeNames[i])
+      return i;
+  return -1;
+}
+
+// A shape of `type` with the parameters the spec defaults to (tinygltf holds those defaults): what an author
+// starts from after changing a shape's type, since the old type's parameters do not carry over -- a radius is
+// not a size. The name and the glTFProperty data are the author's and are kept by the caller.
+tinygltf::Shape defaultShapeOfType(const std::string& type)
+{
+  tinygltf::Shape shape;
+  shape.type = type;
+  return shape;
+}
+
+// A glTF TRS vector that is left out of the file when it holds the default.
+std::vector<double> trsOrEmpty(const glm::vec3& v, float defaultValue)
+{
+  return v == glm::vec3(defaultValue) ? std::vector<double>{} : std::vector<double>{v.x, v.y, v.z};
+}
+
+glm::vec3 vec3Of(const std::vector<double>& v, float fallback)
+{
+  return v.size() >= 3 ? glm::vec3(float(v[0]), float(v[1]), float(v[2])) : glm::vec3(fallback);
+}
+
+glm::quat quatOf(const std::vector<double>& v)
+{
+  return v.size() >= 4 ? glm::normalize(glm::quat(float(v[3]), float(v[0]), float(v[1]), float(v[2]))) : glm::quat(1, 0, 0, 0);
+}
+
+// A mesh a `convexMesh` or `mesh` shape may name: the draft spec requires a single triangle-based primitive
+// with POSITION. The picker below offers only these, so an edit cannot produce a shape the spec rejects.
+bool isShapeMesh(const tinygltf::Model& model, int meshIdx)
+{
+  if(meshIdx < 0 || meshIdx >= static_cast<int>(model.meshes.size()))
+    return false;
+  const std::vector<tinygltf::Primitive>& primitives = model.meshes[static_cast<size_t>(meshIdx)].primitives;
+  if(primitives.size() != 1)
+    return false;
+  const tinygltf::Primitive& primitive = primitives[0];
+  const bool triangles = primitive.mode == TINYGLTF_MODE_TRIANGLES || primitive.mode == TINYGLTF_MODE_TRIANGLE_STRIP
+                         || primitive.mode == TINYGLTF_MODE_TRIANGLE_FAN;
+  return triangles && primitive.attributes.count("POSITION") > 0;
+}
+
+// The rows that edit a shape's parameters, by type. The one place that knows what a shape of each type holds:
+// the Shapes inspector and a node's bounding volume both draw these. Call between PE::begin() and PE::end();
+// `model` is only read, to name the meshes a mesh shape can point at. Returns true when a row changed `shape`.
+bool shapeParameterRows(tinygltf::Shape& shape, const tinygltf::Model& model)
+{
+  bool modif = false;
+  if(shape.type == "box")
+  {
+    shape.box.size.resize(3, 1.0);
+    glm::vec3 size = vec3Of(shape.box.size, 1.0F);
+    if(PE::DragFloat3("Size", glm::value_ptr(size), 0.01F, kMinShapeSize, FLT_MAX, "%.3f", 0,
+                      "Full extent along each axis, centered on the origin."))
+    {
+      shape.box.size = {size.x, size.y, size.z};
+      modif          = true;
+    }
+  }
+  else if(shape.type == "sphere")
+  {
+    float radius = float(shape.sphere.radius);
+    if(PE::DragFloat("Radius", &radius, 0.01F, kMinShapeSize, FLT_MAX))
+    {
+      shape.sphere.radius = radius;
+      modif               = true;
+    }
+  }
+  else if(shape.type == "capsule" || shape.type == "cylinder")
+  {
+    const bool isCapsule = shape.type == "capsule";
+    double&    h         = isCapsule ? shape.capsule.height : shape.cylinder.height;
+    double&    rb        = isCapsule ? shape.capsule.radiusBottom : shape.cylinder.radiusBottom;
+    double&    rt        = isCapsule ? shape.capsule.radiusTop : shape.cylinder.radiusTop;
+    float      height = float(h), bottom = float(rb), top = float(rt);
+    const bool heightChanged =
+        PE::DragFloat("Height", &height, 0.01F, kMinShapeSize, FLT_MAX, "%.3f", 0,
+                      isCapsule ? "Distance between the centers of the two end spheres." : "Length along the Y axis.");
+    const bool bottomChanged = PE::DragFloat("Radius (bottom)", &bottom, 0.01F, kMinShapeSize, FLT_MAX);
+    const bool topChanged    = PE::DragFloat("Radius (top)", &top, 0.01F, kMinShapeSize, FLT_MAX);
+    if(heightChanged || bottomChanged || topChanged)
+    {
+      h     = height;
+      rb    = bottom;
+      rt    = top;
+      modif = true;
+    }
+  }
+  else if(shape.type == "plane")
+  {
+    // A plane lies in XZ and is infinite along an axis whose size is negative -- the spec's default, so the
+    // checkbox writes -1 rather than a very large number, and the file keeps saying "infinite".
+    for(int axis = 0; axis < 2; ++axis)
+    {
+      double& size     = axis == 0 ? shape.plane.sizeX : shape.plane.sizeZ;
+      bool    infinite = size < 0.0;
+      float   value    = infinite ? 1.0F : float(size);
+      ImGui::PushID(axis);
+      const bool changed = PE::entry(
+          axis == 0 ? "Size X" : "Size Z",
+          [&] {
+            bool touched = ImGui::Checkbox("Infinite", &infinite);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(infinite);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            touched |= ImGui::DragFloat("##size", &value, 0.01F, kMinShapeSize, FLT_MAX);
+            ImGui::EndDisabled();
+            return touched;
+          },
+          "Extent along this axis, centered on the origin. An infinite plane is the glTF default.");
+      ImGui::PopID();
+      if(changed)
+      {
+        size  = infinite ? -1.0 : double(value);
+        modif = true;
+      }
+    }
+  }
+  else if(shape.type == "convexMesh" || shape.type == "mesh")
+  {
+    tinygltf::MeshShape& meshShape = shape.type == "mesh" ? shape.mesh : shape.convexMesh;
+    if(model.meshes.empty())
+    {
+      PE::entry("Mesh", [] {
+        ImGui::TextDisabled("(the file has no mesh)");
+        return false;
+      });
+    }
+    else
+    {
+      // The names come straight from the model: no per-frame vector of strings, for a file that may hold many.
+      const auto meshName = [](void* user, int idx) -> const char* {
+        const tinygltf::Mesh& mesh = static_cast<const tinygltf::Model*>(user)->meshes[static_cast<size_t>(idx)];
+        return mesh.name.empty() ? "(unnamed)" : mesh.name.c_str();
+      };
+      int current = meshShape.mesh;
+      if(PE::Combo("Mesh", &current, meshName, const_cast<tinygltf::Model*>(&model), int(model.meshes.size()), -1,
+                   "The mesh whose geometry is the shape.\nIt must hold a single triangle primitive with POSITION."))
+      {
+        meshShape.mesh = current;
+        modif          = true;
+      }
+      // Every mesh stays selectable, so a file that already breaks the rule can be read and re-saved, but a
+      // mesh a shape may not use is called out instead of being silently accepted.
+      if(meshShape.mesh >= 0 && !isShapeMesh(model, meshShape.mesh))
+        ImGui::TextDisabled("This mesh has no single triangle primitive with POSITION, which a shape requires.");
+    }
+  }
+  else
+  {
+    PE::entry("Parameters", [] {
+      ImGui::TextDisabled("(a shape type this version does not know)");
+      return false;
+    });
+  }
+  return modif;
+}
+
+// At most this many "used by" links are listed for a shape: one shared by thousands of nodes needs no more.
+constexpr size_t kMaxShapeUserLinks = 20;
+
+// A shape of `type` sized to enclose `bounds` (the node's content in its own space), or a unit one when there
+// is no content. The shape is centered on the origin; the volume's translation carries the center.
+tinygltf::Shape shapeFittingBounds(const std::string& type, nvutils::Bbox bounds)
+{
+  const glm::vec3 extent = bounds.isEmpty() ? glm::vec3(1.0F) : glm::max(bounds.extents(), glm::vec3(1e-3F));
+  tinygltf::Shape shape;
+  shape.type = type;
+  if(type == "box")
+  {
+    shape.box.size = {extent.x, extent.y, extent.z};
+  }
+  else if(type == "sphere")
+  {
+    shape.sphere.radius = 0.5 * glm::length(extent);  // encloses the box
+  }
+  else  // capsule and cylinder stand along Y
+  {
+    // The radius is the half-diagonal of the bounds in XZ, so the corners are inside. A capsule's caps then stand
+    // beyond the bounds at each end: the height is the full extent so that the corners stay inside the caps.
+    const double radius = 0.5 * std::hypot(double(extent.x), double(extent.z));
+    if(type == "capsule")
+    {
+      shape.capsule.radiusBottom = shape.capsule.radiusTop = radius;
+      shape.capsule.height                                 = extent.y;
+    }
+    else
+    {
+      shape.cylinder.radiusBottom = shape.cylinder.radiusTop = radius;
+      shape.cylinder.height                                  = extent.y;
+    }
+  }
+  return shape;
+}
+
+}  // namespace
+
+// The node's bounding volume: its shape and placement, with the edits an author needs. A drag edits the
+// model live and is one undo step; adding, recalculating, removing and changing the shape type are one step
+// each. The viewport draws the selected node's volume (View > Bounding Volume of Selection).
+void UiInspector::renderBoundingVolumeSection(int nodeIdx)
+{
+  m_boundingVolumeSectionShown = true;
+
+  // A drag on another node that is still pending (the selection changed under it) is closed first, as its own step.
+  if(m_boundingVolumeEdit.active && m_boundingVolumeEdit.node != nodeIdx)
+    finishBoundingVolumeEdit();
+
+  tinygltf::Model&                    model  = m_scene->getModel();
+  const nvvkgltf::BoundingVolumeState before = nvvkgltf::getBoundingVolumeState(model, nodeIdx);
+
+  const auto run = [this, nodeIdx, &before](nvvkgltf::BoundingVolumeState after) {
+    // A drag still pending (a field edited as text stays active) is its own step, recorded before this one.
+    finishBoundingVolumeEdit();
+    m_undoStack->executeCommand(std::make_unique<SetBoundingVolumeCommand>(*m_scene, nodeIdx, before, std::move(after)));
+  };
+  // The volume around the node's own content: bounds in the node's space (see Scene::computeNodeSubtreeBounds).
+  const auto fitted = [this, nodeIdx]() {
+    return nvvkgltf::boundingVolumeStateFromBounds(m_scene->computeNodeSubtreeBounds(nodeIdx));
+  };
+
+  ImGui::PushID("boundingVolume");
+
+  // A tree node like the ones around it (Transform, Node extensions), closed until opened.
+  const bool open = ImGui::TreeNodeEx("Bounding volume", ImGuiTreeNodeFlags_SpanAvailWidth);
+
+  if(open)
+  {
+    if(!before.present)
+    {
+      ImGui::TextDisabled("No bounding volume.");
+      if(ImGui::Button(ICON_MS_ADD " Add"))
+      {
+        nvvkgltf::BoundingVolumeState state = fitted();
+        if(!state.present)  // no geometry: start from a unit box
+        {
+          state.present        = true;
+          state.shape.type     = "box";
+          state.shape.box.size = {1.0, 1.0, 1.0};
+        }
+        run(std::move(state));
+      }
+      ImGui::SetItemTooltip("Adds a box around the node's content (and its children's), in the node's own space.");
+    }
+    else
+    {
+      nvvkgltf::BoundingVolumeState work    = before;
+      tinygltf::Shape&              shape   = work.shape;
+      bool                          modif   = false;
+      bool                          handled = false;  // a one-step edit already ran this frame
+
+      glm::quat rotation = quatOf(work.volume.rotation);
+
+      if(PE::begin())
+      {
+        // Shape type: the glTF 2.1 spec supports box and sphere for a bounding volume (extensions may allow
+        // more). A change refits the new shape around the node's content.
+        // `node.boundingVolume.shape` is a zero-based index into the document's top-level `shapes` array:
+        // "boundingVolume": { "shape": 0 } is shapes[0]. Adding a volume, or editing one whose shape other nodes
+        // share, appends an entry there (setBoundingVolumeState), so the index is shown and leads to that shape.
+        const int shapeIdx = model.nodes[static_cast<size_t>(nodeIdx)].boundingVolume.shape;
+        PE::entry(
+            "Shape",
+            [&] {
+              if(shapeIdx >= 0 && shapeIdx < static_cast<int>(model.shapes.size()))
+                elementLink(elementRefLabel(SceneSelection::SelectionType::eShape, shapeIdx).c_str(),
+                            SceneSelection::SelectionType::eShape, shapeIdx);
+              else
+                ImGui::TextDisabled("(none)");
+              return false;
+            },
+            "The entry of the document's top-level `shapes` array this volume uses, counted from zero.\n"
+            "Click it to inspect that shape.");
+
+        int type = shape.type == "sphere" ? 1 : 0;
+        if(PE::Combo("Type", &type, kShapeTypeNames, kBoundingVolumeShapeTypes, -1,
+                     "The implicit shape that encloses the node's content.\nglTF 2.1 supports box and sphere for bounding volumes."))
+        {
+          const nvutils::Bbox bounds = m_scene->computeNodeSubtreeBounds(nodeIdx);
+          work.shape                 = shapeFittingBounds(kShapeTypeNames[type], bounds);
+          work.volume.rotation.clear();  // the new shape is fitted in the node's space: the old placement would skew it
+          work.volume.scale.clear();
+          if(!bounds.isEmpty())  // the shape is centered on the volume's origin: the translation carries the center
+          {
+            const glm::vec3 center  = bounds.center();
+            work.volume.translation = trsOrEmpty(center, 0.0F);
+          }
+          run(work);
+          handled = true;
+        }
+        if(shape.type != "box" && shape.type != "sphere")
+          ImGui::TextDisabled("This file's shape is a %s: not a bounding volume type in glTF 2.1 core.", shape.type.c_str());
+
+        // The shape's own parameters: the rows the Shapes inspector draws, so a volume and a shape are edited
+        // the same way. The shape lives in `work` and is written back below, copied when other nodes share it.
+        modif |= shapeParameterRows(shape, model);
+
+        // Where the shape sits in the node's space.
+        glm::vec3       translation    = vec3Of(work.volume.translation, 0.0F);
+        glm::vec3       scale          = vec3Of(work.volume.scale, 1.0F);
+        const glm::quat rotationBefore = rotation;
+        if(dragTransformRows(m_boundingVolumeEuler, nodeIdx, translation, rotation, scale))
+        {
+          work.volume.translation = trsOrEmpty(translation, 0.0F);
+          work.volume.scale       = trsOrEmpty(scale, 1.0F);
+          if(rotation != rotationBefore)  // only the rotation control rewrites it; any other edit keeps the stored values
+          {
+            const bool identity = rotation.x == 0.0F && rotation.y == 0.0F && rotation.z == 0.0F;  // not written: the default
+            work.volume.rotation =
+                identity ? std::vector<double>{} : std::vector<double>{rotation.x, rotation.y, rotation.z, rotation.w};
+          }
+          modif = true;
+        }
+        PE::end();
+      }
+
+      if(ImGui::Button(ICON_MS_REFRESH " Recalculate") && !handled)
+      {
+        // The volume is replaced whole by one fitted to the content: translation, rotation and scale reset. The
+        // shape type stays.
+        nvvkgltf::BoundingVolumeState state = fitted();
+        if(state.present)
+        {
+          state.shape             = shapeFittingBounds(shape.type, m_scene->computeNodeSubtreeBounds(nodeIdx));
+          state.volume.extensions = before.volume.extensions;  // glTFProperty data on the volume is the author's
+          state.volume.extras     = before.volume.extras;
+          run(std::move(state));
+          handled = true;
+        }
+      }
+      ImGui::SetItemTooltip(
+          "Refit the shape to the node's content and its children's, in the node's own space.\n"
+          "Resets the translation, rotation and scale. Bind pose: skinning and morph targets are not evaluated.");
+      ImGui::SameLine();
+      if(ImGui::Button(ICON_MS_DELETE " Remove") && !handled)
+      {
+        run({});
+        handled = true;
+      }
+
+      // A drag edits the model live, and is one undo step once it ends.
+      if(modif && !handled)
+      {
+        if(!m_boundingVolumeEdit.active)
+          m_boundingVolumeEdit = {true, nodeIdx, before};
+        nvvkgltf::setBoundingVolumeState(model, nodeIdx, work);
+        m_scene->markNodeDirty(nodeIdx);
+      }
+    }
+    ImGui::TreePop();
+  }
+  ImGui::PopID();
+
+  if(!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsAnyItemActive())
+    finishBoundingVolumeEdit();
+}
+
+// The drag in progress becomes one undo step.
+void UiInspector::finishBoundingVolumeEdit()
+{
+  if(!m_boundingVolumeEdit.active)
+    return;
+  const int                           editedNode = m_boundingVolumeEdit.node;
+  const nvvkgltf::BoundingVolumeState after      = nvvkgltf::getBoundingVolumeState(m_scene->getModel(), editedNode);
+  m_undoStack->pushExecuted(std::make_unique<SetBoundingVolumeCommand>(*m_scene, editedNode, m_boundingVolumeEdit.before, after));
+  m_boundingVolumeEdit = {};
 }
 
 void UiInspector::renderNodeExtensions(int nodeIdx)
@@ -1277,32 +1708,7 @@ void UiInspector::renderPrimitiveProperties(int nodeIdx, int primIdx, int meshId
     std::snprintf(nodeHdr, sizeof(nodeHdr), "NODE  [%d] %s##node_%d", nodeIdx, nodeName, nodeIdx);
     if(ImGui::CollapsingHeader(nodeHdr))
     {
-      if(readOnly)
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s Referenced asset (read-only)", ICON_MS_LOCK);
-      renderOpenReferenceButton(nodeIdx);
-
-      ImGui::BeginDisabled(readOnly);
-      renderNodeVisible(nodeIdx);
-      if(ImGui::TreeNodeEx("Transform##prim_transform", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth))
-      {
-        renderTransformSection(nodeIdx);
-        ImGui::TreePop();
-      }
-      ImGui::EndDisabled();
-
-      if(ImGui::TreeNodeEx("Node extensions##prim_ext", ImGuiTreeNodeFlags_SpanAvailWidth))
-      {
-        ImGui::BeginDisabled(readOnly);
-        renderNodeExtensions(nodeIdx);
-        ImGui::EndDisabled();
-        ImGui::TreePop();
-      }
-
-      if(ImGui::TreeNodeEx("Relationships##prim_rel", ImGuiTreeNodeFlags_SpanAvailWidth))
-      {
-        renderNodeRelationships(nodeIdx);
-        ImGui::TreePop();
-      }
+      renderNodeBody(nodeIdx);
     }
   }
 
@@ -2142,9 +2548,157 @@ void UiInspector::renderAnimationProperties(int animIdx)
   ImGui::TextDisabled("Playback is controlled from the Animations panel.");
 }
 
+// A shape of the top-level `shapes` array: its type and the parameters of that type, edited with the very rows a
+// node's bounding volume uses, and the nodes whose bounding volume uses it. A shape is shared, so an edit here
+// changes it for every one of those nodes -- editing a node's own volume instead copies the shape, and lives in
+// that node's Bounding volume section. A shape has no placement of its own, so nothing of it is drawn here; it
+// shows where a bounding volume uses it.
+void UiInspector::renderShapeProperties(int shapeIdx)
+{
+  tinygltf::Model& model = m_scene->getModel();
+  if(shapeIdx < 0 || shapeIdx >= static_cast<int>(model.shapes.size()))
+  {
+    renderNoSelection();
+    return;
+  }
+  m_shapeSectionShown = true;
+  // A drag on another shape that is still pending (the selection changed under it) is closed first, as its own step.
+  if(m_shapeEdit.active && m_shapeEdit.shape != shapeIdx)
+    finishShapeEdit();
+
+  tinygltf::Shape& shape = model.shapes[static_cast<size_t>(shapeIdx)];
+  ImGui::Text("%s Shape[%d]: %s", ICON_MS_CATEGORY, shapeIdx, shape.name.empty() ? "(unnamed)" : shape.name.c_str());
+  ImGui::Separator();
+
+  const tinygltf::Shape before  = shape;
+  bool                  modif   = false;
+  bool                  handled = false;  // a one-step edit already ran this frame
+
+  ImGui::PushID("shape");
+  if(PE::begin())
+  {
+    int type = shapeTypeIndex(shape.type);
+    if(PE::Combo("Type", &type, kShapeTypeNames, IM_ARRAYSIZE(kShapeTypeNames), -1,
+                 "The kind of implicit shape.\nglTF 2.1 core uses box and sphere for bounding volumes; the other"
+                 " types are there\nfor the extensions that reference shapes."))
+    {
+      // The new type starts from the spec's defaults: the old type's parameters do not carry over.
+      tinygltf::Shape after = defaultShapeOfType(kShapeTypeNames[type]);
+      after.name            = shape.name;
+      after.extensions      = shape.extensions;
+      after.extras          = shape.extras;
+      finishShapeEdit();  // a drag still pending is its own step, recorded before this one
+      m_undoStack->executeCommand(std::make_unique<EditShapeCommand>(*m_scene, shapeIdx, before, std::move(after)));
+      handled = true;
+    }
+    if(!handled)
+    {
+      if(type < 0)
+        ImGui::TextDisabled("This file's type is \"%s\", which this version does not know.", shape.type.c_str());
+      // glTF 2.1 core allows only a box or a sphere for a bounding volume. The editor does not forbid another
+      // type -- an extension may reference this shape -- but it says so, since the file would then be invalid
+      // for the nodes listed below.
+      if(type >= kBoundingVolumeShapeTypes && !shapeUsers(shapeIdx).empty())
+        ImGui::TextDisabled("A bounding volume uses this shape, and glTF 2.1 core allows only %s or %s there.",
+                            kShapeTypeNames[0], kShapeTypeNames[1]);
+      modif = shapeParameterRows(shape, model);
+    }
+    PE::end();
+  }
+  ImGui::PopID();
+
+  // A drag edits the model live, and is one undo step once it ends.
+  if(modif && !handled)
+  {
+    if(!m_shapeEdit.active)
+      m_shapeEdit = {true, shapeIdx, before};
+    m_scene->markShapesDirty();
+  }
+  if(!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsAnyItemActive())
+    finishShapeEdit();
+
+  // Nodes whose bounding volume uses this shape (jump links).
+  ImGui::Separator();
+  ImGui::TextUnformatted("Used by bounding volumes of:");
+  ImGui::Indent();
+  const std::vector<int>& users = shapeUsers(shapeIdx);
+  for(size_t i = 0; i < users.size() && i < kMaxShapeUserLinks; ++i)
+    elementLink(elementRefLabel(SceneSelection::SelectionType::eNode, users[i]).c_str(),
+                SceneSelection::SelectionType::eNode, users[i]);
+  if(users.size() > kMaxShapeUserLinks)
+    ImGui::TextDisabled("... and %zu more", users.size() - kMaxShapeUserLinks);
+  if(users.empty())
+    ImGui::TextDisabled("(no node)");
+  ImGui::Unindent();
+}
+
+// See the header: both pending edits are closed before the model is renumbered under them.
+void UiInspector::finishPendingEdits()
+{
+  if(!m_scene || !m_undoStack)
+    return;
+  finishBoundingVolumeEdit();
+  finishShapeEdit();
+}
+
+// The drag in progress becomes one undo step.
+void UiInspector::finishShapeEdit()
+{
+  if(!m_shapeEdit.active)
+    return;
+  const tinygltf::Model& model  = m_scene->getModel();
+  const int              edited = m_shapeEdit.shape;
+  if(edited >= 0 && edited < static_cast<int>(model.shapes.size()))
+    m_undoStack->pushExecuted(std::make_unique<EditShapeCommand>(*m_scene, edited, m_shapeEdit.before,
+                                                                 model.shapes[static_cast<size_t>(edited)]));
+  m_shapeEdit = {};
+}
+
+// The nodes whose bounding volume uses `shapeIdx`. Scanned once per shape and per change of the scene, not every
+// frame: a scene can hold hundreds of thousands of nodes. A drag on the shape bumps the revision as well, so the
+// scan runs again while the mouse is down, which is bounded and only while the author is dragging.
+const std::vector<int>& UiInspector::shapeUsers(int shapeIdx)
+{
+  const tinygltf::Model& model = m_scene->getModel();
+  // A parameter drag bumps the revision every frame (markShapesDirty) but cannot change which nodes use the
+  // shape, so the list is kept as it is for the length of the drag.
+  const uint64_t revision =
+      m_shapeEdit.active && m_shapeEdit.shape == shapeIdx ? m_shapeUsers.revision : m_scene->getNodeTransformRevision();
+  if(m_shapeUsers.shape != shapeIdx || m_shapeUsers.revision != revision || m_shapeUsers.nodeCount != model.nodes.size())
+  {
+    m_shapeUsers = {shapeIdx, revision, model.nodes.size(), {}};
+    for(int n = 0; n < static_cast<int>(model.nodes.size()); ++n)
+      if(model.nodes[static_cast<size_t>(n)].boundingVolume.shape == shapeIdx)
+        m_shapeUsers.nodes.push_back(n);
+  }
+  return m_shapeUsers.nodes;
+}
+
 //==================================================================================================
 // TRANSFORM SECTION
 //==================================================================================================
+
+bool UiInspector::dragTransformRows(CachedEuler& cache, int id, glm::vec3& translation, glm::quat& rotation, glm::vec3& scale)
+{
+  // Re-decompose euler from quaternion only on selection change or external
+  // modification (gizmo, animation). This avoids the gimbal lock that occurs when
+  // round-tripping through glm::eulerAngles() every frame (Y clamped to [-90,90]).
+  // The distance between quaternions is linear in the angle (the dot product is not, and misses a degree or less).
+  const float quatDistance = std::min(glm::length(rotation - cache.quat), glm::length(rotation + cache.quat));
+  if(id != cache.nodeIdx || quatDistance > 1e-5f)
+    cache = {id, glm::degrees(glm::eulerAngles(rotation)), rotation};
+
+  bool modif = false;
+  modif |= PE::DragFloat3("Translation", glm::value_ptr(translation), 0.01f * m_bbox.radius());
+  const bool rotated = PE::DragFloat3("Rotation", glm::value_ptr(cache.euler), 0.1f);
+  modif |= PE::DragFloat3("Scale", glm::value_ptr(scale), 0.01f);
+  if(rotated)
+  {
+    rotation   = glm::quat(glm::radians(cache.euler));
+    cache.quat = rotation;
+  }
+  return modif || rotated;
+}
 
 void UiInspector::renderTransformSection(int nodeIdx)
 {
@@ -2154,17 +2708,6 @@ void UiInspector::renderTransformSection(int nodeIdx)
   glm::quat rotation;
   tinygltf::utils::getNodeTRS(node, translation, rotation, scale);
 
-  // Re-decompose euler from quaternion only on node selection change or external
-  // modification (gizmo, animation). This avoids the gimbal lock that occurs when
-  // round-tripping through glm::eulerAngles() every frame (Y clamped to [-90,90]).
-  bool externalQuatChange = glm::abs(glm::dot(rotation, m_cachedEuler.quat)) < (1.0f - 1e-4f);
-  if(nodeIdx != m_cachedEuler.nodeIdx || externalQuatChange)
-  {
-    m_cachedEuler.nodeIdx = nodeIdx;
-    m_cachedEuler.euler   = glm::degrees(glm::eulerAngles(rotation));
-    m_cachedEuler.quat    = rotation;
-  }
-
   // Capture pre-edit TRS for undo snapshot (before DragFloat3 modifies values)
   glm::vec3 preEditT = translation;
   glm::quat preEditR = rotation;
@@ -2172,10 +2715,7 @@ void UiInspector::renderTransformSection(int nodeIdx)
 
   if(PE::begin())
   {
-    bool modif = false;
-    modif |= PE::DragFloat3("Translation", glm::value_ptr(translation), 0.01f * m_bbox.radius());
-    modif |= PE::DragFloat3("Rotation", glm::value_ptr(m_cachedEuler.euler), 0.1f);
-    modif |= PE::DragFloat3("Scale", glm::value_ptr(scale), 0.01f);
+    bool modif = dragTransformRows(m_cachedEuler, nodeIdx, translation, rotation, scale);
 
     // Size of the node's geometry subtree along its own axes. Editing a dimension rewrites Scale
     // (all axes under Keep Proportions), so it shares the undo cycle below.
@@ -2224,8 +2764,6 @@ void UiInspector::renderTransformSection(int nodeIdx)
 
     if(modif)
     {
-      rotation           = glm::quat(glm::radians(m_cachedEuler.euler));
-      m_cachedEuler.quat = rotation;
       if(m_scene)
         m_scene->editor().setNodeTRS(nodeIdx, translation, rotation, scale);
     }

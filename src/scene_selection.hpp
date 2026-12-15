@@ -48,7 +48,8 @@ public:
     eTexture,    // Texture (image + sampler reference)
     eImage,      // Image (pixel source)
     eSampler,    // Sampler (wrap / filter)
-    eAnimation   // Animation (channels + samplers)
+    eAnimation,  // Animation (channels + samplers)
+    eShape       // glTF 2.1 shape (top-level `shapes`)
   };
 
   // Complete selection context - contains all relevant indices
@@ -68,6 +69,7 @@ public:
     int           imageIndex      = -1;  // For images
     int           samplerIndex    = -1;  // For samplers
     int           animationIndex  = -1;  // For animations
+    int           shapeIndex      = -1;  // For shapes
   };
 
   // Event types for external notification (decouples UI from renderer)
@@ -76,9 +78,9 @@ public:
     NodeSelected,
     PrimitiveSelected,
     MaterialSelected,
-    CameraOrLightSelected,  // A camera or light picked by index: no render node, so the geometry highlight must go
-    CameraApply,            // User wants to apply camera to view
-    CameraSetFromView       // User wants to set camera from current view
+    NonGeometrySelected,  // A camera, light or shape picked by index: no render node, so the geometry highlight must go
+    CameraApply,          // User wants to apply camera to view
+    CameraSetFromView     // User wants to set camera from current view
   };
 
   struct Event
@@ -122,6 +124,7 @@ public:
   void selectImage(int imageIdx);
   void selectSampler(int samplerIdx);
   void selectAnimation(int animationIdx);
+  void selectShape(int shapeIdx);
   void clearSelection();
 
   // Event callback for external systems

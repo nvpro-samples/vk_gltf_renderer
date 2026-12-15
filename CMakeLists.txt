@@ -489,6 +489,8 @@ endif()
 source_group("Shaders"          FILES ${SHADER_SRC_SLANG_FILES} ${SHADER_H_FILES})
 source_group("Shaders/Compiled" FILES ${GENERATED_SHADER_HEADERS})
 source_group("Shaders/Shared"   FILES ${SHADER_SHARED_SLANG_FILES})
+# Fold CMake's generated unity batch files (unity_N_cxx.cxx) into one collapsed IDE folder.
+source_group("unity" REGULAR_EXPRESSION "unity_[0-9]+_c(xx)?\\.c(xx)?$")
 
 target_sources(${PROJECT_NAME} PRIVATE
   ${GENERATED_SHADER_HEADERS}
@@ -736,7 +738,7 @@ include(CPack)
 
 
 #####################################################################################
-# ██████╗ ██████╗ ███╗   ██╗███████╗██╗ ██████╗    ███████╗██╗   ██╗███╗   ███╗
+#  ██████╗ ██████╗ ███╗   ██╗███████╗██╗ ██████╗    ███████╗██╗   ██╗███╗   ███╗
 # ██╔════╝██╔═══██╗████╗  ██║██╔════╝██║██╔════╝    ██╔════╝██║   ██║████╗ ████║
 # ██║     ██║   ██║██╔██╗ ██║█████╗  ██║██║  ███╗   ███████╗██║   ██║██╔████╔██║
 # ██║     ██║   ██║██║╚██╗██║██╔══╝  ██║██║   ██║   ╚════██║██║   ██║██║╚██╔╝██║

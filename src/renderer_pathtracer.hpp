@@ -168,6 +168,8 @@ public:
     bool caustics  = false;  // True when the beta caustics are compiled in (USE_CAUSTICS).
     nvvkgltf::SceneFeatureSet features{};  // only meaningful when `optimal == true`
     int dlssTransparency = 0;  // USE_DLSS_TRANSP the pipeline was specialized with (Dlss::TransparencyMode).
+    int shadowCatcher = 0;  // USE_SHADOW_CATCHER the pipeline was specialized with (1 = the infinite plane catches shadows).
+    int catcherLightSamples = 1;  // CATCHER_LIGHT_SAMPLES the pipeline was specialized with.
 
     // Same SPIR-V: every shader macro matches. dlssTransparency is a pipeline specialization
     // constant, not a macro, so it is left out. dlss and dlssGuide are compared in every mode (they
@@ -178,7 +180,11 @@ public:
       return wireframe == o.wireframe && visualize == o.visualize && omm == o.omm && optimal == o.optimal && dlss == o.dlss
              && dlssGuide == o.dlssGuide && caustics == o.caustics && (optimal ? (features == o.features) : true);
     }
-    bool operator==(const VariantKey& o) const { return sameShader(o) && dlssTransparency == o.dlssTransparency; }
+    bool operator==(const VariantKey& o) const
+    {
+      return sameShader(o) && dlssTransparency == o.dlssTransparency && shadowCatcher == o.shadowCatcher
+             && catcherLightSamples == o.catcherLightSamples;
+    }
     // The fields sameShader() sees differ on, e.g. "omm 0->1, dlss 1->0", for the recompile log.
     std::string shaderDiff(const VariantKey& to) const;
   };
@@ -244,15 +250,31 @@ public:
   };
   struct PipelineBuildInfo
   {
-    VkShaderModule module           = VK_NULL_HANDLE;
-    bool           useSER           = false;  // USE_SER specialization constant
-    int            dlssTransparency = 0;      // USE_DLSS_TRANSP specialization constant (Dlss::TransparencyMode)
-    const char*    label            = "";     // Log prefix, e.g. "RTX (prefetch)"
-    const char*    entry            = "computeMain";  // The entry point of the module to build the compute pipeline for
+    VkShaderModule module              = VK_NULL_HANDLE;
+    bool           useSER              = false;  // USE_SER specialization constant
+    int            dlssTransparency    = 0;      // USE_DLSS_TRANSP specialization constant (Dlss::TransparencyMode)
+    int            shadowCatcher       = 0;      // USE_SHADOW_CATCHER specialization constant
+    int            catcherLightSamples = 1;      // CATCHER_LIGHT_SAMPLES specialization constant
+    const char*    label               = "";     // Log prefix, e.g. "RTX (prefetch)"
+    const char*    entry = "computeMain";        // The entry point of the module to build the compute pipeline for
   };
   VkPipeline buildRqPipeline(const PipelineBuildInfo& info) const;
   RtxBuild   buildRtxPipeline(Resources& resources, const PipelineBuildInfo& info) const;
   int        currentDlssTransparency() const;  // The DLSS transparency mode the pipelines are specialized with.
+  // 1 while the infinite plane is a shadow catcher: the pipelines are specialized with it, so the
+  // catcher's per-pixel state and its buffer cost nothing in every other frame. This is the wanted
+  // value, from the settings; what the live pipelines were built with is m_compiled.shadowCatcher.
+  static int currentShadowCatcher(const Resources& resources);
+  // How many light samples a catcher hit pairs: more than one only where the frame traces a single
+  // path per pixel and has no accumulation behind it, which is every frame DLSS renders.
+  int currentCatcherLightSamples(const Resources& resources) const;
+
+  // Shadow catcher: one shaderio::ShadowCatcherPixel per pixel of the traced region, the pair of
+  // sums the ratio estimator divides (see gltf_pathtrace.slang::processPixel). Allocated while the
+  // catcher is on, grow-only like the caustic splats, and freed behind the frames in flight when it
+  // turns off. Returns the device address for the push constant, 0 when there is none.
+  VkDeviceAddress updateShadowCatcherBuffer(Resources& resources, VkExtent2D renderSize);
+  nvvk::Buffer    m_shadowCatcherBuffer{};
   // gltf_pathtrace.slang for `key`, into `spirv`: from the SPIR-V cache (spirv_cache.hpp) when this variant was built
   // before, else compiled and stored.
   bool           compileSpirv(Resources& resources, const VariantKey& key, std::vector<uint32_t>& spirv);
@@ -302,11 +324,11 @@ public:
   // A tab of the Settings panel: what the bar shows for it
   struct TabDesc
   {
-    SettingsTab       tab    = SettingsTab::eSampling;
-    const char*       label  = nullptr;  // The visible text: padded, so the dot has room
-    const char*       id     = nullptr;
-    ImGuiTabItemFlags flags  = ImGuiTabItemFlags_None;
-    const char*       hint   = nullptr;
+    SettingsTab       tab   = SettingsTab::eSampling;
+    const char*       label = nullptr;  // The visible text: padded, so the dot has room
+    const char*       id    = nullptr;
+    ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
+    const char*       hint  = nullptr;
   };
   TabSettings       tabSettings(SettingsTab tab, const Resources& resources) const;
   bool              isTabChanged(SettingsTab tab, const Resources& resources) const;
@@ -321,10 +343,10 @@ public:
   // Adaptive sampling for performance optimization
   void                                  updateAdaptiveSampling(Resources& resources);
   void                                  restartAdaptiveSampling();
-  sample_schedule::ThroughputSearch     m_throughputSearch;       // Auto SPP's Throughput target
-  sample_schedule::FrameRateControl     m_frameRateControl;       // Auto SPP's frame-rate targets
+  sample_schedule::ThroughputSearch     m_throughputSearch;         // Auto SPP's Throughput target
+  sample_schedule::FrameRateControl     m_frameRateControl;         // Auto SPP's frame-rate targets
   double                                m_prevAdaptiveWallMs{0.0};  // Wall time of the frame before
-  std::chrono::steady_clock::time_point m_lastAdaptiveFrameTime;  // When the previous frame was rendered
+  std::chrono::steady_clock::time_point m_lastAdaptiveFrameTime;    // When the previous frame was rendered
 #if defined(USE_OPTIX_DENOISER)
   // The "Optix denoiser" profiler section's GPU time: the CUDA-measured invoke, per in-flight frame slot
   std::array<double, nvutils::ProfilerTimeline::MAX_FRAME_DELAY> m_optixGpuUs{};
@@ -347,12 +369,14 @@ public:
   // and the accumulation denoiser's several times a second.
   bool m_dlssPhase{false};
   bool m_takeover{false};  // The first frame the accumulation denoiser has after DLSS-RR's
+  // DLSS-RR rendered the previous frame, at its render size: the next frame without it starts over
+  bool                                       m_prevFrameDlss{false};
   std::chrono::steady_clock::time_point      m_lastViewChange{};
   static constexpr std::chrono::milliseconds kDlssHold{300};
   DenoiserHandoff                            m_handoff;
-  std::atomic<uint32_t>      m_pipelineGeneration{0};   // Bumped whenever a new or swapped pipeline is installed
-  uint64_t                   m_adaptivePipelineKey{0};  // Pipeline (generation, technique) Auto SPP was found with
-  bool                       m_adaptiveSampling{true};
+  std::atomic<uint32_t> m_pipelineGeneration{0};   // Bumped whenever a new or swapped pipeline is installed
+  uint64_t              m_adaptivePipelineKey{0};  // Pipeline (generation, technique) Auto SPP was found with
+  bool                  m_adaptiveSampling{true};
   int m_adaptiveSamples{MIN_SAMPLES_PER_PIXEL};  // Auto SPP's samples per frame; ptSamples keeps the user's value
   int m_totalSamplesAccumulated{0};              // Track total samples separately
   int m_frameSamples{1};      // Samples per pixel traced this frame: ptSamples, fewer on a frame that ends on a stop

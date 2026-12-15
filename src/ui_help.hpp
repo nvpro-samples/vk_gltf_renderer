@@ -31,7 +31,7 @@
 // the toolbar and the key handling use. The Camera tab's mouse table and keys are generated from the
 // camera binding table (camera_controls.hpp), the same one that drives the camera.
 
-#include <volk.h>
+#include <vulkan/vulkan_core.h>
 
 namespace nvutils {
 class CameraManipulator;

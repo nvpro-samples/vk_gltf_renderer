@@ -27,6 +27,7 @@
 //
 
 #include <cassert>
+#include <volk.h>
 #include <span>
 #include <unordered_set>
 

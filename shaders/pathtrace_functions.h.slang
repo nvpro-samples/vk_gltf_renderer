@@ -142,7 +142,8 @@ bool ptDlssActive()
 //-----------------------------------------------------------------------
 struct SampleResult
 {
-  float4 radiance = float4(0, 0, 0, 0);
+  float4 radiance   = float4(0, 0, 0, 0);
+  bool   catcherHit = false;  // the sample landed on the shadow catcher (its alpha is the matte, not a surface's)
 #if USE_CAUSTICS
   float3 caustic = float3(0, 0, 0);  // What the photon map gave the path: not a path's radiance, so no firefly clamp
 #endif
@@ -923,66 +924,117 @@ float computeSkySunHitMisWeight(float lastSamplePdf)
 }
 
 //-----------------------------------------------------------------------
+// The camera-visible background
+//-----------------------------------------------------------------------
+
+// What a ray that hits nothing shows along `direction`. This is the *background* field, which is
+// not always the lighting one: a solid colour, an authored sky evaluated analytically, a blurred
+// HDR and the physical sky's per-ray radiance each stand in for the baked lighting image, and a
+// sky whose sun is kept out of that image gets its disk added here.
+//
+// Two readers share it, which is why it is a function: the primary miss (tryPrimaryMissBackplate)
+// and the shadow catcher, which multiplies it by the ratio of what the ground receives. The order
+// of the tests is the order of those cases and must stay as it is -- a blurred physical sky is the
+// blurred bake plus the disk, not the per-ray radiance.
+float3 evalCameraBackground(float3 direction, SceneFrameInfo* frameInfo)
+{
+  if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseSolidBackground))
+    return frameInfo->backgroundColor;
+
+  const float3 dir = quatRotateInverse(frameInfo->envRotation, direction);
+
+  if(hasAuthoredSkyBackground(frameInfo->envSkyType))
+    return evalAuthoredSkyBackground(dir, frameInfo) * frameInfo->envIntensity;
+
+  if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseHdrEnvironment) && frameInfo->envBlur > 0)
+  {
+    const float2 uv = getSphericalUv(dir);
+    return (smoothHDRBlur(texturesHdr[HDR_IMAGE_INDEX], uv, frameInfo->envBlur).xyz + evalSunDiskBackground(dir, frameInfo))
+           * frameInfo->envIntensity;
+  }
+
+  if(frameInfo->sunDisk != nullptr)
+    return evalPhysicalSkyBackground(direction, frameInfo) * frameInfo->envIntensity;
+
+  // The lighting field itself: the baked image for a sky, the file for an HDR. Already scaled by
+  // the environment intensity, and for these environments it is also what the camera sees.
+  float3 envColor;
+  float  envPdf;
+  sampleEnvironment(direction, frameInfo, envColor, envPdf);
+  return envColor;
+}
+
+//-----------------------------------------------------------------------
 // Infinite plane and shadow catcher
 //-----------------------------------------------------------------------
 
-// It returns true if the shadow catcher path should continue, false otherwise
-bool handleShadowCatcher(IRaytracer      raytracer,
+// The shadow catcher: a ground that lights the scene and casts its shadows, but shows nothing of
+// itself. Its two sums go straight into the pixel's ShadowCatcherPixel rather than back through
+// the path: the catcher writes them at the end of a camera ray, and carrying them in
+// PathTracerState would keep them live across every Trace() of the bounce loop, which costs about
+// twice as much. The background behind the catcher is not evaluated here for the same reason --
+// processPixel does it once a frame, along the camera ray of a sample that landed here.
+//
+// What the catcher keeps is the *change* the scene makes to the light the ground receives, so this
+// estimates that light twice from one light sample -- once as the scene occludes it, once as if the
+// scene were not there -- and leaves the division to processPixel, which divides the two sums per
+// channel once they are accumulated. Dividing sums rather than averaging per-sample ratios is what
+// makes a bright light count for more than a dim one.
+//
+// The ground's BRDF and its albedo appear in both estimates and cancel in the ratio, so neither is
+// evaluated: an unoccluded catcher returns the background unchanged, whatever colour the plane is,
+// and a shadow carries the colour and the strength of the light it blocks. The catcher ends the
+// path here; whether it goes on to reflect is shadeInfinitePlane's. See docs/shadow_catcher.md.
+void handleShadowCatcher(IRaytracer      raytracer,
                          HitState        hit,
-                         bsdf::Material  mat,
-                         inout RayDesc   ray,
-                         inout float3    radiance,
-                         inout float3    throughput,
-                         inout float     lastSamplePdf,
+                         RayDesc         ray,
+                         inout PathTracerState pt,
                          inout uint      seed,
                          bool            shadowInside,      // the catcher lies inside a medium...
                          float3          shadowExtinction,  // ...of this extinction
                          SceneFrameInfo* frameInfo)
 {
-  DirectLight directLight;
-  sampleLights(hit.pos, mat.core.frame.N, ray.Direction, seed, directLight);
-
-  float3 shadowFactor = float3(1, 1, 1);
-  if(dot(directLight.direction, hit.nrm) > 0.0f && directLight.pdf != 0.0f)
+  // The same light sample on both sides of the ratio cancels most of the sampling noise, and
+  // sampleLights() covers the environment, the punctual lights and the emitters. One paired sample
+  // makes a ratio of 0 or 1 and nothing between, though, and a pixel whose sample was blocked
+  // composes pure black on a fully opaque matte; a frame that traces one path per pixel -- every
+  // frame, with DLSS -- has no accumulation for that to average into, so there the one catcher hit
+  // pairs several light samples. The count is a specialization constant: a second shadow ray in
+  // the compiled shader costs the whole launch about a tenth of its throughput whether it runs or
+  // not, and at 1 this loop is not in the shader at all.
+  float3 weight   = float3(0.0f);  // the two sums of this catcher sample, over its light samples
+  float3 shadowed = float3(0.0f);
+  for(int i = 0; i < CATCHER_LIGHT_SAMPLES; i++)
   {
+    DirectLight directLight;
+    sampleLights(hit.pos, hit.nrm, ray.Direction, seed, directLight);
+
+    const float cosTheta = dot(directLight.direction, hit.nrm);
+    if(cosTheta <= 0.0f || directLight.pdf == 0.0f)
+      continue;
+
+    // radianceOverPdf already carries the division by the sampling density, selection included.
+    const float3 sampleWeight = pt.throughput * directLight.radianceOverPdf * cosTheta;
+
     RayDesc shadowRay;
     shadowRay.Origin    = hit.pos;
     shadowRay.Direction = directLight.direction;
     shadowRay.TMin      = 0.0;
-    shadowRay.TMax      = INFINITE;
-    shadowFactor        = raytracer.TraceShadow(shadowRay, seed, shadowInside, shadowExtinction);
+    shadowRay.TMax      = directLight.distance;  // bounded by the light: nothing beyond it shadows it
+
+    weight += sampleWeight;
+    shadowed += sampleWeight * raytracer.TraceShadow(shadowRay, seed, shadowInside, shadowExtinction);
   }
+  const float invSamples = 1.0f / float(CATCHER_LIGHT_SAMPLES);
 
-  float3 envColor;
-  float  envPdf;
-  sampleEnvironment(ray.Direction, frameInfo, envColor, envPdf);
+  // One 16-byte word each, and the sample's coverage rides in the first.
+  pushConst.shadowCatcher[g_shadowCatcherPixel].visible += float4(shadowed * invSamples, 1.0f);
+  pushConst.shadowCatcher[g_shadowCatcherPixel].reference += float4(weight * invSamples, 0.0f);
 
-  if(all(shadowFactor == float3(1, 1, 1)))
-  {
-    float misWeight = computeEnvHitMisWeight(lastSamplePdf, envPdf);
-    radiance += throughput * misWeight * envColor;
-    return false;
-  }
-
-  radiance += envColor * shadowFactor;
-  radiance -= envColor * (1.0f - shadowFactor) * frameInfo->shadowCatcherDarkenAmount;
-
-  // The ground is a plain metallic-roughness surface: single scattering, no tables
-  const bsdf::View         view = bsdf::makeView(mat, -ray.Direction, bsdf::noAlbedos());
-  const bsdf::SampleResult s    = bsdf::sample(mat, view, float3(rand(seed), rand(seed), rand(seed)), bsdf::NoAlbedoTable());
-
-  if(s.event == bsdf::kEventNone)
-  {
-    return false;
-  }
-
-  float3 offsetDir = dot(s.L, hit.geonrm) > 0 ? hit.geonrm : -hit.geonrm;
-  ray.Origin       = safeOffsetRay(hit.pos, offsetDir, hit.offsetDistance);
-  ray.Direction    = s.L;
-  throughput *= s.weight;
-  lastSamplePdf = s.pdf;
-
-  return true;
+  // What the pixel shows is the background along its camera ray, scaled by the ratio these sums
+  // make; processPixel composes it once the frame's samples are in.
+  pt.catcherHit = true;
+  pt.solid      = false;  // not a surface: the catcher writes its own alpha, from the ratio
 }
 
 bool checkInfinitePlaneIntersection(RayDesc ray, inout HitPayload payload, inout HitState hit, SceneFrameInfo* frameInfo)
@@ -1424,7 +1476,7 @@ enum PathStepResult
 {
   eSurfaceHit,      // The ray reached a surface and it was shaded: the next ray and the shadow ray are ready
   eVolumeContinue,  // The ray scattered inside a medium before the surface: trace the new ray, no surface bounce counted
-  eEarlyContinue,   // The ray passed the shadow-catcher plane: trace the next ray, no shadow ray
+  eBounceDone,      // The step produced the next ray itself and wants no shadow ray (the shadow catcher's reflection)
   eBreak,           // The path ends here
 }
 
@@ -1451,6 +1503,8 @@ struct PathTracerState
   float2  maxRoughness  = float2(0.0);
   bool    solid         = true;
   bool    firstHitHazed = true;  // false when the camera ray landed on the shadow catcher
+  bool    catcherHit    = false;  // the camera ray landed on the shadow catcher (USE_SHADOW_CATCHER)
+  bool    catcherMuteEnv = false;  // this segment is the catcher's reflection: it may show the scene, not the backdrop
   RayCone cone          = {0.0F, pushConst.pixelAngle};
   int     surfaceDepth  = 0;
 #if GLTF_USE_TRANSMISSION || GLTF_USE_VOLUME
@@ -1565,29 +1619,15 @@ bool tryPrimaryMissBackplate(RayDesc ray, SceneFrameInfo* frameInfo, inout PathT
   pt.firstHitPosPrev = ray.Direction;
 #endif
 
-  if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseSolidBackground))
+  // The environments whose visible background is not the lighting field: a solid colour, an
+  // authored sky evaluated analytically (sampling the baked lat-long would show a sky with no sun
+  // in it -- see sky_background.h.slang) and a blurred HDR. evalCameraBackground computes all
+  // three; the test here only decides whether the path can end now, before the MIS-weighted miss.
+  if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseSolidBackground)
+     || hasAuthoredSkyBackground(frameInfo->envSkyType)
+     || (hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseHdrEnvironment) && frameInfo->envBlur > 0))
   {
-    pt.radiance = frameInfo->backgroundColor;
-    return true;
-  }
-
-  // Authored sky: the visible background is evaluated analytically, sun and all. Sampling the
-  // baked lat-long here instead would show a sky with no sun in it -- see sky_background.h.slang.
-  if(hasAuthoredSkyBackground(frameInfo->envSkyType))
-  {
-    const float3 dir = quatRotateInverse(frameInfo->envRotation, ray.Direction);
-    pt.radiance      = evalAuthoredSkyBackground(dir, frameInfo) * frameInfo->envIntensity;
-    return true;
-  }
-
-  if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseHdrEnvironment) && frameInfo->envBlur > 0)
-  {
-    float3 dir = quatRotateInverse(frameInfo->envRotation, ray.Direction);
-    float2 uv  = getSphericalUv(dir);
-    // The physical sky's disk is not in its baked image, so it is added here as on the unblurred
-    // path; a no-op for every other environment.
-    const float3 blurred = smoothHDRBlur(texturesHdr[HDR_IMAGE_INDEX], uv, frameInfo->envBlur).xyz;
-    pt.radiance          = (blurred + evalSunDiskBackground(dir, frameInfo)) * frameInfo->envIntensity;
+    pt.radiance = evalCameraBackground(ray.Direction, frameInfo);
     return true;
   }
 
@@ -1598,6 +1638,7 @@ SampleResult packSampleResult(PathTracerState pt)
 {
   SampleResult sampleResult = {};
   sampleResult.radiance     = float4(pt.radiance, pt.solid ? 1 : 0);
+  sampleResult.catcherHit   = pt.catcherHit;
 #if USE_CAUSTICS
   sampleResult.caustic = pt.causticRadiance;
 #endif

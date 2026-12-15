@@ -145,14 +145,17 @@ def core_properties(out_dir: Path) -> None:
                     "uri": data_uri("image/png", png_1x1((204, 77, 51, 255)))}]
     m["asset"]["thumbnail"] = 0
 
-    # #36 shapes: one of each type the current draft defines.
-    # PROVISIONAL(Khronos MR 17): the draft also lists convexMesh and mesh, which tinygltf does not parse yet.
+    # #36 shapes: one of each type the current draft defines (the plane twice, finite and infinite).
+    # PROVISIONAL(Khronos MR 17, PR 2636): convexMesh and mesh hold a mesh index only.
     m["shapes"] = [
         {"type": "box", "name": "bounds", "box": {"size": [2.0, 2.0, 1.0]}},
         {"type": "sphere", "sphere": {"radius": 0.75}},
         {"type": "capsule", "capsule": {"height": 1.0, "radiusTop": 0.25, "radiusBottom": 0.5}},
         {"type": "cylinder", "cylinder": {"height": 2.0, "radiusTop": 0.5, "radiusBottom": 0.5}},
         {"type": "plane", "plane": {"sizeX": 4.0, "sizeZ": 3.0}},
+        {"type": "convexMesh", "name": "hull", "convexMesh": {"mesh": 0}},
+        {"type": "mesh", "mesh": {"mesh": 0}},
+        {"type": "plane", "name": "ground", "plane": {}},
     ]
 
     # #37 bounding volumes: a two-level BVH (root box encloses the child sphere).

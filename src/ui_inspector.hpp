@@ -42,6 +42,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <nvutils/bounding_box.hpp>
 
+#include "gltf_bounding_volumes.hpp"
 #include "scene_selection.hpp"
 #include "ui_host_services.hpp"
 
@@ -67,6 +68,12 @@ public:
   void setSelection(SceneSelection* selection) { m_selection = selection; }
   void setUndoStack(UndoStack* undoStack) { m_undoStack = undoStack; }
   void setBbox(nvutils::Bbox bbox) { m_bbox = bbox; }
+
+  // Close the drag in progress, if any, as its own undo step. Call this before an operation that
+  // renumbers the model or clears the undo stack (Compact Scene): a pending edit holds a snapshot of
+  // what it started from, indices included, and pushing it afterwards would let undo restore indices
+  // that no longer mean the same thing.
+  void finishPendingEdits();
 
   // Host services shared with the scene browser: image file dialog, texture thumbnails, toasts. Without
   // them the "Load from file" action, slot/picker thumbnails, and error toasts are unavailable.
@@ -94,6 +101,7 @@ private:
   //==================================================================================================
   void renderNoSelection();
   void renderNodeProperties(int nodeIdx);
+  void renderNodeBody(int nodeIdx);  // shared by the Node and Primitive selections
   void renderPrimitiveProperties(int nodeIdx, int primIdx, int meshIdx);
   void renderMaterialProperties(int matIdx);
   void renderMeshProperties(int meshIdx);
@@ -104,6 +112,7 @@ private:
   void renderImageProperties(int imageIdx);
   void renderSamplerProperties(int samplerIdx);
   void renderAnimationProperties(int animIdx);
+  void renderShapeProperties(int shapeIdx);  // glTF 2.1 shape: its type and the parameters of that type
 
   // Clickable cross-reference: renders `label` as a link and, when clicked, selects (jumps to) element
   // `index` of the given kind so the Inspector navigates the glTF graph. Negative index => disabled dash.
@@ -139,6 +148,11 @@ private:
   //==================================================================================================
   void renderTransformSection(int nodeIdx);
   void renderNodeVisible(int nodeIdx);  // core node.visible checkbox, above Transform
+  void finishBoundingVolumeEdit();
+  void finishShapeEdit();
+  // The nodes whose bounding volume uses a shape, cached (see the definition).
+  const std::vector<int>& shapeUsers(int shapeIdx);
+  void renderBoundingVolumeSection(int nodeIdx);  // glTF 2.1 node.boundingVolume: shape, placement, recalculate, remove
   void renderMaterialSection(int matIdx);
   void renderReferencedMaterialNote(int matIdx);  // glTF 2.1: a material of a referenced file
   void renderClickedPart(int nodeIdx);            // the placed part a viewport click on this node hit
@@ -244,6 +258,9 @@ private:
     glm::quat quat{1, 0, 0, 0};
   };
   CachedEuler m_cachedEuler;
+  // The Translation / Rotation / Scale rows of a node and of its bounding volume. `cache` keeps the Euler angles
+  // between frames; `rotation` follows an edit. Returns true when a row changed.
+  bool dragTransformRows(CachedEuler& cache, int id, glm::vec3& translation, glm::quat& rotation, glm::vec3& scale);
 
   // Transform snapshot for undo: captures pre-edit TRS when a DragFloat3 edit begins.
   // Pushed as SetTransformCommand when the edit ends.
@@ -257,6 +274,40 @@ private:
   TransformSnapshot m_transformSnapshot;
   bool              m_transformModifiedLastFrame = false;
   bool              m_uniformDimensions          = true;  // Dimensions row: Keep Proportions checkbox
+
+  // Bounding volume section: the edit in progress (a drag runs over many frames and is one undo step), and the
+  // Euler angles of the volume's rotation, kept like the node's own to avoid gimbal flips.
+  struct BoundingVolumeEdit
+  {
+    bool                          active = false;
+    int                           node   = -1;
+    nvvkgltf::BoundingVolumeState before;
+  };
+  BoundingVolumeEdit m_boundingVolumeEdit;
+  CachedEuler        m_boundingVolumeEuler;
+  // The section was drawn this frame: an edit still pending after a frame without it is closed.
+  bool m_boundingVolumeSectionShown = false;
+
+  // Shape inspector: the edit in progress (a drag runs over many frames and is one undo step), and whether the
+  // shape was drawn this frame, like the bounding volume section above.
+  struct ShapeEdit
+  {
+    bool            active = false;
+    int             shape  = -1;
+    tinygltf::Shape before;
+  };
+  ShapeEdit m_shapeEdit;
+  bool      m_shapeSectionShown = false;
+
+  // The nodes a shape is used by, kept between frames: see shapeUsers().
+  struct ShapeUsers
+  {
+    int              shape     = -1;
+    uint64_t         revision  = 0;
+    size_t           nodeCount = 0;
+    std::vector<int> nodes;
+  };
+  ShapeUsers m_shapeUsers;
 
   // Material snapshot for undo: captures full tinygltf::Material before editing starts.
   // Pushed as EditMaterialCommand when the edit cycle ends.

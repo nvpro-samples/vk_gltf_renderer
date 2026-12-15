@@ -43,6 +43,13 @@ struct UiHostServices
   std::function<bool(int, const nvvkgltf::TextureBinding&)> isTextureIsolated;  // is this the one shown?
   std::function<void(int, const nvvkgltf::TextureBinding&, bool)> toggleTextureIsolate;  // show it, or go back to the rendered view
 
+  // glTF 2.1 asset.thumbnail: capture the viewport as the thumbnail (undoable), with the size and format the
+  // user picks here (they are persisted settings of the renderer).
+  std::function<void()> captureThumbnail;
+  int*                  thumbnailSize{};    // longer side in pixels
+  int*                  thumbnailFormat{};  // nvvkgltf::ThumbnailFormat
+
+  bool                  canCaptureThumbnail() const { return captureThumbnail && thumbnailSize && thumbnailFormat; }
   bool                  canIsolateTexture() const { return static_cast<bool>(toggleTextureIsolate); }
   bool                  canPickImage() const { return static_cast<bool>(pickImageFile); }
   std::filesystem::path pickImage() const { return pickImageFile ? pickImageFile() : std::filesystem::path{}; }

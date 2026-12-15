@@ -227,6 +227,13 @@ public:
   // assigned to, so callers should assign the returned index to a slot before the rebuild runs.
   [[nodiscard]] int importImageAsTexture(const std::filesystem::path& path, std::string* error = nullptr);
 
+  // glTF 2.1 asset.thumbnail: append `image` (encoded bytes in image.image, as_is) to model.images and make it the
+  // thumbnail. The image it replaces stays in the model (undo restores it, and a texture may use it). Returns the
+  // previous asset.thumbnail (-1: none). SetThumbnailCommand makes it undoable through restoreThumbnail().
+  int setThumbnail(tinygltf::Image image);
+  // Undo of setThumbnail: pop the appended image and make `previous` the thumbnail again.
+  void restoreThumbnail(int previous);
+
   // Replace the pixels of an existing image (by index) with those of a file, in place: every texture
   // and material keeps pointing at this image index. Validated up front; false + *error on failure.
   // Sets DirtyFlags::texturesChanged.
@@ -240,13 +247,13 @@ public:
   // referenced by nothing and is safe to remove with removeImageAt().
   [[nodiscard]] int countTextureRefsToImage(int imageIndex) const;
 
-  // Remove an image no texture references (asserts the precondition), shifting higher image indices
-  // down and remapping every texture source accordingly. Sets DirtyFlags::texturesChanged. Pair with
+  // Remove an image no texture references and that is not the glTF 2.1 asset.thumbnail (asserts both),
+  // shifting higher image indices down and remapping every texture source and asset.thumbnail accordingly. Sets DirtyFlags::texturesChanged. Pair with
   // insertImageAt() for undo.
   void removeImageAt(int imageIndex);
 
   // Inverse of removeImageAt(): shift image indices at/after imageIndex up and insert `image` there,
-  // remapping texture sources. Sets DirtyFlags::texturesChanged.
+  // remapping texture sources and asset.thumbnail. Sets DirtyFlags::texturesChanged.
   void insertImageAt(int imageIndex, const tinygltf::Image& image);
 
   // ---------- Material ops ----------

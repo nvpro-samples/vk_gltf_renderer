@@ -25,6 +25,7 @@
 //
 
 #include <algorithm>
+#include <volk.h>
 #include <atomic>
 #include <cassert>
 #include <cinttypes>
@@ -1568,7 +1569,10 @@ void nvvkgltf::SceneVk::createDefaultImage(nvvk::CmdUploaderInterface& staging, 
 void nvvkgltf::SceneVk::materializeImage(VkCommandBuffer cmd, nvvk::CmdUploaderInterface& staging, size_t imageId)
 {
   if(!createImage(cmd, staging, m_images[imageId]))
+  {
     createDefaultImage(staging, static_cast<uint32_t>(imageId), {255, 0, 255, 255});  // not present or failed to load
+    m_images[imageId].placeholder = true;
+  }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1659,6 +1663,7 @@ void nvvkgltf::SceneVk::createTextureImages(VkCommandBuffer             cmd,
   std::set<int> usedImages;
   for(const auto& texture : model.textures)
     usedImages.insert(tinygltf::utils::getTextureImageIndex(texture));
+  usedImages.insert(model.asset.thumbnail);  // glTF 2.1 asset.thumbnail: not a texture, but the UI shows it
 
   // Load images in parallel, sorting by their size so larger images come first
   // for better multi-thread utilization. While we do this we also resolve
@@ -1982,6 +1987,10 @@ void nvvkgltf::SceneVk::findSrgbImages(const tinygltf::Model& model)
       m_sRgbImages.insert(tinygltf::utils::getTextureImageIndex(texture));
     }
   }
+
+  // glTF 2.1 asset.thumbnail is deliberately NOT here: ImGui writes the texels straight to the gamma-space
+  // swapchain, so it wants the stored bytes (UNORM view); an sRGB view would decode them and look dark.
+  // (A texture that also uses the image as base color still makes it sRGB.)
 }
 
 //--------------------------------------------------------------------------------------------------

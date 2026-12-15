@@ -209,7 +209,8 @@ void BenchmarkController::registerParameters(nvutils::ParameterRegistry* paramet
 
   parameterRegistry->add({.name = "selectCamera",
                           .help = "Select a glTF camera by index, as a click in the Cameras list does (no render "
-                                  "node is selected). An index with no camera or light selects nothing to frame.",
+                                  "node is selected, so nothing of the geometry stays highlighted). A negative "
+                                  "index clears the selection.",
                           .callbackSuccess =
                               [this](const nvutils::ParameterBase* const) {
                                 if(m_callbacks.selectSceneCamera)
@@ -219,13 +220,25 @@ void BenchmarkController::registerParameters(nvutils::ParameterRegistry* paramet
 
   parameterRegistry->add({.name = "selectLight",
                           .help = "Select a glTF light by index, as a click in the Lights list does (no render "
-                                  "node is selected). An index with no camera or light selects nothing to frame.",
+                                  "node is selected, so nothing of the geometry stays highlighted). A negative "
+                                  "index clears the selection.",
                           .callbackSuccess =
                               [this](const nvutils::ParameterBase* const) {
                                 if(m_callbacks.selectSceneLight)
                                   m_callbacks.selectSceneLight(m_options.selectLightIndex);
                               }},
                          &m_options.selectLightIndex);
+
+  parameterRegistry->add({.name = "selectShape",
+                          .help = "Select a glTF 2.1 shape of the top-level `shapes` array by index, as a click in "
+                                  "the Shapes list does, which shows it in the Inspector. A shape has no placement, "
+                                  "so nothing is framed or drawn. A negative index clears the selection.",
+                          .callbackSuccess =
+                              [this](const nvutils::ParameterBase* const) {
+                                if(m_callbacks.selectSceneShape)
+                                  m_callbacks.selectSceneShape(m_options.selectShapeIndex);
+                              }},
+                         &m_options.selectShapeIndex);
 
   parameterRegistry->add({.name = "fitObject",
                           .help = "Fit the camera to the current selection, as Fit Object (Ctrl+F) does. Resets "
@@ -238,6 +251,16 @@ void BenchmarkController::registerParameters(nvutils::ParameterRegistry* paramet
                                   m_callbacks.resetFrame();
                               }},
                          &m_options.fitObjectTrigger, true);
+
+  parameterRegistry->add({.name = "captureThumbnail",
+                          .help = "Capture the viewport as the glTF 2.1 asset.thumbnail, as Asset Info > Capture does "
+                                  "(size and format: --thumbnailSize, --thumbnailFormat).",
+                          .callbackSuccess =
+                              [this](const nvutils::ParameterBase* const) {
+                                if(m_callbacks.captureThumbnail)
+                                  m_callbacks.captureThumbnail();
+                              }},
+                         &m_options.captureThumbnailTrigger, true);
 }
 
 //--------------------------------------------------------------------------------------------------

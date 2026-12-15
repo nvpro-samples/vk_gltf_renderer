@@ -91,7 +91,7 @@ void SceneSelection::selectCamera(int camIdx)
   m_selection.type        = SelectionType::eCamera;
   m_selection.cameraIndex = camIdx;
 
-  emitEvent({EventType::CameraOrLightSelected, camIdx, -1});
+  emitEvent({EventType::NonGeometrySelected, camIdx, -1});
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -103,7 +103,7 @@ void SceneSelection::selectLight(int lightIdx)
   m_selection.type       = SelectionType::eLight;
   m_selection.lightIndex = lightIdx;
 
-  emitEvent({EventType::CameraOrLightSelected, lightIdx, -1});
+  emitEvent({EventType::NonGeometrySelected, lightIdx, -1});
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -128,6 +128,17 @@ void SceneSelection::selectSampler(int samplerIdx)
   m_selection              = {};
   m_selection.type         = SelectionType::eSampler;
   m_selection.samplerIndex = samplerIdx;
+}
+
+void SceneSelection::selectShape(int shapeIdx)
+{
+  m_selection            = {};
+  m_selection.type       = SelectionType::eShape;
+  m_selection.shapeIndex = shapeIdx;
+
+  // A shape has no geometry of its own, so the mesh highlight of whatever was selected before has to go, the
+  // way it does for a camera or a light; otherwise the viewport keeps outlining it and Fit Object acts on it.
+  emitEvent({EventType::NonGeometrySelected, shapeIdx, -1});
 }
 
 void SceneSelection::selectAnimation(int animationIdx)

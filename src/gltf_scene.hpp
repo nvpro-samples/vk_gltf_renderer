@@ -714,6 +714,12 @@ public:
   // its TRS: multiply the extents by the node's scale for its displayed size. Uses accessor min/max
   // (bind pose; skinning and morph targets are not evaluated). Empty if the subtree has no geometry.
   [[nodiscard]] nvutils::Bbox computeNodeSubtreeBounds(int nodeID) const;
+  // AABB of the geometry the node draws *itself*, children excluded, in `toTarget` space (identity: the node's
+  // own frame, before its TRS). Empty when it draws none. The one place that knows how a node's geometry is
+  // drawn: its mesh, the same mesh once per EXT_mesh_gpu_instancing instance, or -- for a placing node whose
+  // referenced file is static -- the meshes of its instance set, which are not nodes at all. Each draw's AABB is
+  // transformed once, by `toTarget` times the draw's own matrix, so the box stays as tight as the frame allows.
+  [[nodiscard]] nvutils::Bbox nodeOwnDrawnBounds(int nodeID, const glm::mat4& toTarget = glm::mat4(1.0f)) const;
 
   //--------------------------------------------------------------------------------------------------
   // Resource Management
@@ -785,8 +791,12 @@ public:
   void markLightDirty(int lightIndex);
   void markRenderNodeDirty(int renderNodeIndex, bool forVk = true, bool forRtx = true);
   void markNodeDirty(int nodeIndex);
-  // Bumped by every markNodeDirty(): a node's TRS (or what hangs off it) may have changed. Lets a
-  // cache of something derived from node transforms, such as computeNodeSubtreeBounds(), be kept.
+  // A shape of the top-level `shapes` array changed. No render data derives from a shape -- it is drawn only
+  // where a node's bounding volume uses it -- so this invalidates the caches keyed on the revision below and
+  // nothing more, in O(1) however many nodes share the shape.
+  void markShapesDirty() { ++m_nodeTransformRevision; }
+  // Bumped by every markNodeDirty() and markShapesDirty(): a node's TRS, or what hangs off it, may have
+  // changed. Lets a cache of something derived from node transforms, such as computeNodeSubtreeBounds(), be kept.
   [[nodiscard]] uint64_t getNodeTransformRevision() const { return m_nodeTransformRevision; }
   void markSamplerDirty(int samplerIndex);  // In-place wrap/filter edit; SceneVk updates the VkSampler only
   void markRenderNodeRtxDirtyForMaterials(const std::unordered_set<int>& materialIds);  // For TLAS instance flags
@@ -841,7 +851,7 @@ private:
   int             getMaterialVariantIndex(const tinygltf::Primitive& primitive, int currentVariant);
   void createRenderNodesForNode(int nodeID, const glm::mat4& worldMatrix, bool visible, const PrimitiveKeyMap& primMap);
   bool handleRenderNode(int nodeID, glm::mat4 worldMatrix, const PrimitiveKeyMap& primMap);
-  std::vector<glm::mat4> gpuInstancingMatrices(const tinygltf::Value& attributes);
+  std::vector<glm::mat4> gpuInstancingMatrices(const tinygltf::Value& attributes) const;
   void createInstanceSetRenderNodes(int nodeID, const InstanceSet& set, const glm::mat4& worldMatrix, bool visible, const PrimitiveKeyMap& primMap);
   int  renderPrimitiveOf(int nodeID, int mesh, size_t primitive, const PrimitiveKeyMap& primMap) const;
   void assignDeformedRenderPrimitives();

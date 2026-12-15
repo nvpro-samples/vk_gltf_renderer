@@ -74,7 +74,7 @@
 #include "ui_presentation_mode.hpp"
 #include "ui_thumbnail_cache.hpp"
 #include "ui_toast.hpp"
-#include "ui_viewport_icons.hpp"
+#include "gizmo_node_icons.hpp"
 #include "scene_selection.hpp"
 #include "gizmo_visuals_vk.hpp"
 #include "timeline_pipeline.hpp"
@@ -404,6 +404,7 @@ private:
   void resetFrame();
   void handleSelectionEvent(const SceneSelection::Event& event);  // SceneSelection callback, set in the constructor
   void selectSceneNodeFromScript(int nodeIndex);                  // Script-driven selection (Inspector/Scene Browser)
+  void clearScriptSelection();  // Script-driven clear: the selection, the render-node set and the accumulation
   // Script-driven *ray-pick* selection (--pickNode, `pickrendernode`): selects the given glTF node's
   // first render primitive the same way a real 3D-viewport click would - unlike
   // selectSceneNodeFromScript() above, this supplies finite (camera-eye/node-position) selectionPoint/
@@ -472,6 +473,12 @@ private:
   std::vector<BenchmarkController::MemorySample> benchmarkMemorySamples() const;
   void                                           saveHeadlessOutputImage();
   VkResult saveViewportImage(const std::filesystem::path& filename);  // .hdr: linear render, else tonemapped
+  // File > Save Image: set by the menu, which runs before the frame renders; onPostRender saves the frame, drawn
+  // without the glyphs of the lights and cameras.
+  std::filesystem::path m_viewportSavePending{};
+  // Asset Info > Capture thumbnail: like m_viewportSavePending, taken after the next frame, drawn without the glyphs.
+  bool                  m_thumbnailCapturePending = false;
+  void                  captureThumbnail();  // viewport -> scaled, encoded -> the asset's thumbnail, as one undo step
   std::filesystem::path headlessOutputPathOrDefault() const;
   void                  logDenoiserTimings() const;  // DENOISER_TIMING lines (headless)
   // --outputSamples: the samples per pixel of the image shown, and which one it is (DisplayBuffer)
@@ -495,7 +502,6 @@ private:
   void registerCommands();         // The menu, toolbar and keyboard commands (m_commands), once at attach
   bool hasValidScene();
   int  selectedNodeIndex();  // The node of a node or primitive selection, or -1
-  ui::viewport_icons::Request viewportIconRequest(const ImVec2& imageOrigin, const ImVec2& imageSize);  // The light and camera glyphs to show
   bool selectIconAt(const ImVec2& imageOrigin, const ImVec2& imageSize, const ImVec2& mousePos);  // A click on a glyph selects its node
   int  framingNodeIndex();  // The node Fit Object frames: a node, primitive, camera or light selection's node, or -1
   void fitCamera(bool wholeScene);
@@ -633,9 +639,31 @@ private:
   BusyWindow    m_busy;
   Silhouette    m_silhouette;     // Silhouette renderer
   VisualHelpers m_visualHelpers;  // Grid + transform gizmo overlay
-  HoverPicker   m_hoverPicker;    // KHR_interactivity hover detection (docs/interactivity.md Phase E)
-  EnvBaker      m_envBaker;       // Bakes analytic skies into the shared lighting environment
-  SkyBruneton   m_skyBruneton;    // Precomputed atmospheric scattering LUTs
+
+  // What the bounding volume overlay's line list was built from; rebuilt when any of it changes.
+  struct BoundsLinesKey
+  {
+    int         selectedNode = -1;  // the node whose volume is drawn for the selection, or -1
+    bool        all          = false;
+    const void* scene        = nullptr;
+    uint64_t    transformRev = 0;
+    size_t      nodes        = 0;
+    size_t      shapes       = 0;
+    int         currentScene = -1;
+    bool        operator==(const BoundsLinesKey&) const = default;
+  } m_boundsLinesKey;
+  OverlayVk::Layer* m_boundsOverlay = nullptr;  // the overlay layer that holds the wireframes; owned by m_visualHelpers
+  void              updateBoundingVolumeLines();
+
+  // The glyphs of the lights and cameras: an overlay layer, rebuilt only when what they are made of changes.
+  NodeIcons         m_nodeIcons;
+  OverlayVk::Layer* m_iconsOverlay = nullptr;  // owned by m_visualHelpers
+  bool  nodeIconsShown();  // there is a scene, and not in presentation mode, while a still renders or an image is saved
+  void  updateNodeIcons();
+  float m_viewportPixelScale = 1.0F;  // viewport pixels per pixel of the glyphs and overlay lines: the display's scale
+  HoverPicker m_hoverPicker;          // KHR_interactivity hover detection (docs/interactivity.md Phase E)
+  EnvBaker    m_envBaker;             // Bakes analytic skies into the shared lighting environment
+  SkyBruneton m_skyBruneton;          // Precomputed atmospheric scattering LUTs
   // Which environment the firefly clamp was last calibrated for, as an int so it can hold a
   // "none yet" sentinel. The clamp is a starting point the user is free to override, so it is
   // recalibrated when the environment changes *kind* and not on every re-bake.
@@ -824,6 +852,7 @@ private:
     bool saveScreenFile{false};
     bool reloadShaders{false};
     bool compactScene{false};
+    bool createBoundingVolumes{false};
   } m_menuRequests;
 
   BenchmarkController m_benchmark;

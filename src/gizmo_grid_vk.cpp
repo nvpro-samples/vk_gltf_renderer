@@ -50,6 +50,7 @@
 //=============================================================================
 
 #include "gizmo_grid_vk.hpp"
+#include <volk.h>
 
 #include <algorithm>
 #include <cmath>

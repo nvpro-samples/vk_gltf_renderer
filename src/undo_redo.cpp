@@ -390,6 +390,99 @@ void SetNodeVisibleCommand::apply(bool visible)
 }
 
 //--------------------------------------------------------------------------------------------------
+// SetBoundingVolumeCommand
+//--------------------------------------------------------------------------------------------------
+
+SetBoundingVolumeCommand::SetBoundingVolumeCommand(nvvkgltf::Scene&              scene,
+                                                   int                           nodeIndex,
+                                                   nvvkgltf::BoundingVolumeState before,
+                                                   nvvkgltf::BoundingVolumeState after)
+    : m_scene(scene)
+    , m_nodeIndex(nodeIndex)
+    , m_before(std::move(before))
+    , m_after(std::move(after))
+{
+}
+
+std::string SetBoundingVolumeCommand::description() const
+{
+  if(!m_after.present)
+    return "Remove bounding volume";
+  return m_before.present ? "Edit bounding volume" : "Add bounding volume";
+}
+
+void SetBoundingVolumeCommand::apply(const nvvkgltf::BoundingVolumeState& state)
+{
+  nvvkgltf::setBoundingVolumeState(m_scene.getModel(), m_nodeIndex, state);
+  m_scene.markNodeDirty(m_nodeIndex);  // the overlay rebuilds its lines on this
+}
+
+//--------------------------------------------------------------------------------------------------
+// CreateBoundingVolumesCommand
+//--------------------------------------------------------------------------------------------------
+
+CreateBoundingVolumesCommand::CreateBoundingVolumesCommand(nvvkgltf::Scene& scene, nvvkgltf::AddedBoundingVolumes added)
+    : m_scene(scene)
+    , m_added(std::move(added))
+{
+}
+
+void CreateBoundingVolumesCommand::execute()
+{
+  tinygltf::Model& model = m_scene.getModel();
+  if(model.shapes.size() >= m_added.shapeCount)  // put the appended shapes back where the pass had them
+    model.shapes.resize(m_added.shapeCount);
+  model.shapes.insert(model.shapes.end(), m_added.shapes.begin(), m_added.shapes.end());
+  for(size_t i = 0; i < m_added.volumes.size(); ++i)
+  {
+    const int node = m_added.volumes[i].first;
+    if(node >= 0 && node < static_cast<int>(model.nodes.size()))
+      model.nodes[node].boundingVolume = m_added.volumes[i].second;
+  }
+  m_scene.markShapesDirty();  // the overlay rebuilds its lines on this
+}
+
+void CreateBoundingVolumesCommand::undo()
+{
+  tinygltf::Model& model = m_scene.getModel();
+  for(size_t i = 0; i < m_added.volumes.size(); ++i)
+  {
+    const int node = m_added.volumes[i].first;
+    if(node >= 0 && node < static_cast<int>(model.nodes.size()))
+      model.nodes[node].boundingVolume = {};
+  }
+  if(model.shapes.size() >= m_added.shapeCount)
+    model.shapes.resize(m_added.shapeCount);
+  m_scene.markShapesDirty();
+}
+
+//--------------------------------------------------------------------------------------------------
+// EditShapeCommand
+//--------------------------------------------------------------------------------------------------
+
+EditShapeCommand::EditShapeCommand(nvvkgltf::Scene& scene, int shapeIndex, tinygltf::Shape before, tinygltf::Shape after)
+    : m_scene(scene)
+    , m_shapeIndex(shapeIndex)
+    , m_before(std::move(before))
+    , m_after(std::move(after))
+{
+}
+
+std::string EditShapeCommand::description() const
+{
+  return m_before.type == m_after.type ? "Edit shape" : "Change shape type";
+}
+
+void EditShapeCommand::apply(const tinygltf::Shape& shape)
+{
+  tinygltf::Model& model = m_scene.getModel();
+  if(m_shapeIndex < 0 || m_shapeIndex >= static_cast<int>(model.shapes.size()))
+    return;
+  model.shapes[static_cast<size_t>(m_shapeIndex)] = shape;
+  m_scene.markShapesDirty();  // the overlay rebuilds the volumes that use it on this
+}
+
+//--------------------------------------------------------------------------------------------------
 // SetSkySunCommand
 //--------------------------------------------------------------------------------------------------
 
@@ -675,6 +768,29 @@ void ImportImageAsTextureCommand::undo()
     m_scene.getDirtyFlags().texturesChanged = true;
 }
 
+
+//--------------------------------------------------------------------------------------------------
+// SetThumbnailCommand
+//--------------------------------------------------------------------------------------------------
+
+SetThumbnailCommand::SetThumbnailCommand(nvvkgltf::Scene& scene, int previousThumbnail)
+    : m_scene(scene)
+    , m_previous(previousThumbnail)
+    , m_image(std::make_unique<tinygltf::Image>(scene.getModel().images.back()))  // the image setThumbnail just appended
+{
+}
+
+SetThumbnailCommand::~SetThumbnailCommand() = default;
+
+void SetThumbnailCommand::execute()
+{
+  m_scene.editor().setThumbnail(*m_image);  // redo: LIFO, the previous thumbnail is back as it was
+}
+
+void SetThumbnailCommand::undo()
+{
+  m_scene.editor().restoreThumbnail(m_previous);
+}
 
 //--------------------------------------------------------------------------------------------------
 // AddLightCommand

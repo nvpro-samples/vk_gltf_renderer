@@ -29,6 +29,7 @@
 #include "ui_xmp.hpp"
 #include "undo_redo.hpp"
 #include "gltf_scene.hpp"
+#include "asset_thumbnail.hpp"
 #include "gltf_scene_editor.hpp"
 #include "gltf_scene_animation.hpp"
 #include "tinygltf_utils.hpp"
@@ -453,10 +454,75 @@ void UiSceneBrowser::renderAssetInfoTab()
   // XMP button for asset-level metadata
   ui_xmp::renderInfoButton(&m_scene->getModel(), asset.extensions, "asset_xmp_popup");
 
+  renderAssetThumbnail();
+
   ImGui::Separator();
 
   // Full metadata panel (collapsible)
   ui_xmp::renderMetadataPanel(&m_scene->getModel());
+}
+
+// glTF 2.1 asset.thumbnail: the picture that previews the asset. It is an entry of model.images that no texture uses,
+// so it is on the GPU only for this panel (SceneVk loads it for that) and never in the render. An image that is
+// missing, unreadable or in a format this renderer cannot decode (the spec allows any media type) gets a placeholder:
+// a thumbnail is optional, so it is never an error.
+void UiSceneBrowser::renderAssetThumbnail()
+{
+  const tinygltf::Model& model = m_scene->getModel();
+  const int              index = model.asset.thumbnail;
+
+  if(index >= 0)
+  {
+    const float box   = ImGui::GetTextLineHeight() * 10.0f;
+    ImVec2      shown = ImVec2(box, box);
+
+    const bool        inRange = index < static_cast<int>(model.images.size());
+    const ImTextureID tex     = inRange && m_getImageThumbnail ? m_getImageThumbnail(index) : ImTextureID(0);
+    ImGui::Spacing();
+    if(tex != ImTextureID(0))
+    {
+      const tinygltf::Image& image = model.images[index];
+      if(image.width > 0 && image.height > 0)  // keep the aspect inside the box
+      {
+        const float aspect = float(image.width) / float(image.height);
+        shown              = aspect >= 1.0f ? ImVec2(box, box / aspect) : ImVec2(box * aspect, box);
+      }
+      ImGui::Image(tex, shown);
+    }
+    else
+    {
+      const ImVec2 min = ImGui::GetCursorScreenPos();
+      ImGui::Dummy(shown);
+      ImDrawList* draw = ImGui::GetWindowDrawList();
+      draw->AddRect(min, ImVec2(min.x + shown.x, min.y + shown.y), ImGui::GetColorU32(ImGuiCol_Border));
+      const char*  icon     = ICON_MS_IMAGE_NOT_SUPPORTED;
+      const char*  text     = "No preview";
+      const ImVec2 iconSize = ImGui::CalcTextSize(icon);
+      const ImVec2 textSize = ImGui::CalcTextSize(text);
+      const ImU32  color    = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+      draw->AddText(ImVec2(min.x + (shown.x - iconSize.x) * 0.5f, min.y + shown.y * 0.5f - iconSize.y), color, icon);
+      draw->AddText(ImVec2(min.x + (shown.x - textSize.x) * 0.5f, min.y + shown.y * 0.5f), color, text);
+    }
+    ImGui::TextDisabled("Thumbnail: image %d%s", index,
+                        inRange && !model.images[index].mimeType.empty() ? (" (" + model.images[index].mimeType + ")").c_str() : "");
+  }
+
+  if(m_host.canCaptureThumbnail())
+  {
+    ImGui::PushID("thumbnail");
+    ImGui::SetNextItemWidth(ImGui::GetTextLineHeight() * 6.0f);
+    ImGui::DragInt("##size", m_host.thumbnailSize, 1.0f, 16, static_cast<int>(nvvkgltf::kMaxThumbnailSide), "%d px");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetTextLineHeight() * 7.0f);
+    ImGui::Combo("##format", m_host.thumbnailFormat, "PNG\0WebP\0");
+    ImGui::SameLine();
+    if(ImGui::Button(ICON_MS_ADD_A_PHOTO " Capture"))
+      m_host.captureThumbnail();
+    ImGui::SetItemTooltip(
+        "Use the viewport as the glTF 2.1 asset.thumbnail: an image that previews this asset without loading it. "
+        "Saving then writes a glTF 2.1 file. Undoable.");
+    ImGui::PopID();
+  }
 }
 
 //==================================================================================================

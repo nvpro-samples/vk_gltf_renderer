@@ -135,7 +135,10 @@ blends from one to the other instead of switching:
 - **It is no sample of the accumulation.** That frame restarts the sample count
   (`PathTracer::setupPushConstant`), whether or not the hand-off is on, so the accumulated image and
   its spp hold path-traced samples only. This also keeps OptiX's 2x upscale from reading DLSS's
-  display-size image as its half-size input (`OptiXDenoiser::updateDenoiser`).
+  display-size image as its half-size input (`OptiXDenoiser::updateDenoiser`). Any frame that follows
+  a DLSS frame without being one restarts it the same way (`PathTracer::m_prevFrameDlss`), the takeover
+  or not: OptiX or OIDN turned on while DLSS runs would otherwise add to the shadow catcher's per-pixel
+  sums, still indexed at DLSS's render size.
 - **The frames after it run the regular shader.** DLSS's guide captures (`USE_DLSS_SHADER`) cost
   every sample, so the specialized shader compiles them in only for the frames DLSS renders
   (`PathTracer::makeVariantKey`). The universal shader that renders until the specialized one is

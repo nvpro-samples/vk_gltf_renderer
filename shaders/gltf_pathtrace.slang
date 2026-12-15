@@ -57,6 +57,9 @@
 // For example, to use print statements in the shader, set this to true.
 // Add printf and enable the Validation layer debug output.
 static bool doDebug = false;
+// Shadow catcher (USE_SHADOW_CATCHER): the pixel this thread is tracing, so handleShadowCatcher can
+// add to its sums without the path carrying them. Set once per pixel by processPixel.
+static uint g_shadowCatcherPixel = 0;
 
 #include "gltf_material_eval.h.slang"
 #include "gltf_scene_io.h.slang"
@@ -124,6 +127,8 @@ float3 evalPhysicalSkyBackground(float3 worldDir, SceneFrameInfo* frameInfo)
 // Specialization constants
 [[vk::constant_id(0)]]  int USE_SER = 1;
 [[vk::constant_id(1)]]  int USE_DLSS_TRANSP = 0; // Dlss::TransparencyMode: 1 = primary surface replacement through clear glass
+[[vk::constant_id(2)]]  int USE_SHADOW_CATCHER = 0; // 0 = off, 1 = the infinite plane is a shadow catcher (ratio estimator + its buffer), 2 = it reflects too
+[[vk::constant_id(3)]]  int CATCHER_LIGHT_SAMPLES = 1; // light samples a catcher hit pairs; >1 only where the frame traces one path per pixel (DLSS)
 
 // clang-format on
 
@@ -150,8 +155,11 @@ PathStepResult shadeInfinitePlane(IRaytracer          raytracer,
   mat = bsdf::makeMaterial(frameInfo->infinitePlaneBaseColor, frameInfo->infinitePlaneMetallic,
                            frameInfo->infinitePlaneRoughness, hit.nrm);
 
-  // Shadow catcher: invisible plane that shows only shadows for compositing
-  if(!hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneInfinitePlaneShadowCatcher))
+  // Shadow catcher: an invisible ground that shows only what the scene does to the light it
+  // receives. Both tests agree -- the host specializes the pipeline from the same setting -- and
+  // the constant is what folds the catcher's state away when it is off.
+  if(USE_SHADOW_CATCHER == 0 || pushConst.shadowCatcher == nullptr
+     || !hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneInfinitePlaneShadowCatcher))
     return PathStepResult.eSurfaceHit;
 
   // The medium in front of the plane, as for a mesh: the ray may scatter before
@@ -170,11 +178,61 @@ PathStepResult shadeInfinitePlane(IRaytracer          raytracer,
   // atmosphere; aerial perspective at the plane would haze it a second time.
   if(firstRay)
     pt.firstHitHazed = false;
-  bool continuePath = handleShadowCatcher(raytracer, hit, mat, ray, pt.radiance, pt.throughput, pt.lastSamplePdf, seed,
-                                          ptIsInside(pt), shadowExtinction, frameInfo);
-  if(!continuePath)
-    return PathStepResult.eBreak;        // Catch the shadow
-  return PathStepResult.eEarlyContinue;  // Continue the path tracing from the infinite plane, missed the shadow catcher path
+  handleShadowCatcher(raytracer, hit, ray, pt, seed, ptIsInside(pt), shadowExtinction, frameInfo);
+
+  // The ground's reflection, when it is asked for: an extra ray for every catcher sample that
+  // survives the roulette below, which a ground seen at grazing incidence mostly does. The
+  // specialization constant keeps all of it out of a shader built for the shadow alone.
+  if(USE_SHADOW_CATCHER < 2)
+    return PathStepResult.eBreak;
+
+  // The ratio above is the ground's *diffuse* response, and that is the only one
+  // that cancels: a specular lobe is not proportional to the same incident-light integral, so it
+  // cannot be folded into the ratio and is carried as its own, additive term -- the path simply
+  // continues on it, and what it brings back lands in the pixel's radiance like any other bounce.
+  // Only kLobeGgx is drawn: the diffuse lobe is what the ratio already stands for.
+  const bsdf::View reflView =
+      bsdf::makeView(mat, -ray.Direction,
+                     bsdf::lookupAlbedos(mat, -ray.Direction, texturesHdr[HDR_LUT_INDEX], texturesHdr[HDR_SHEEN_INDEX]));
+  if(!(reflView.selGgx > 0.0f))
+    return PathStepResult.eBreak;
+  const bsdf::LutAlbedoTable reflTable = {texturesHdr[HDR_LUT_INDEX]};
+  const bsdf::SampleResult   reflSample =
+      bsdf::sampleLobe(mat, reflView, float3(rand(seed), rand(seed), rand(seed)), bsdf::kLobeGgx, reflTable);
+  if(reflSample.event == bsdf::kEventNone)
+    return PathStepResult.eBreak;
+
+  // sampleLobe divides the lobe's value by the probability of *drawing* it; this caller always
+  // draws it, so that probability goes back in and what is left is the GGX lobe alone.
+  const float3 reflWeight = reflSample.weight * reflView.selGgx;
+
+  // A dielectric ground reflects about 4% head-on. Tracing every one of those rays would cost as
+  // much as the shadow and show almost nothing, so the lobe is carried by Russian roulette: the
+  // estimate stays unbiased and the cost follows how reflective the ground actually is -- a matte
+  // ground pays for the fewest rays, a mirror for every one. Neither is free; the measurements are
+  // in docs/shadow_catcher.md.
+  const float reflContinue = min(max(reflWeight.x, max(reflWeight.y, reflWeight.z)), 1.0f);
+  if(!(reflContinue > 0.0f) || rand(seed) >= reflContinue)
+    return PathStepResult.eBreak;
+  pt.throughput *= reflWeight / reflContinue;
+
+  pt.maxRoughness = max(mat.core.alpha, pt.maxRoughness);
+  ray.Origin      = safeOffsetRay(hit.pos, dot(reflSample.L, hit.geonrm) > 0 ? hit.geonrm : -hit.geonrm, hit.offsetDistance);
+  ray.Direction   = reflSample.L;
+  // The catcher samples no light of its own (its next-event estimate feeds the ratio, not the
+  // radiance), so no light technique shares the weight of what this ray finds: it takes all of it.
+  pt.lastSamplePdf = DIRAC;
+  // ... and what it finds must be the scene. An invisible ground that mirrored the backdrop would
+  // draw a second horizon over the one already behind it; only the change the objects make shows.
+  pt.catcherMuteEnv = true;
+
+#if USE_DLSS_SHADER
+  // #DLSS - the reflection is this pixel's specular hit, as a glossy bounce off a mesh would be
+  if(firstRay && ptDlssActive())
+    pt.guide.captureSpecularHit = true;
+#endif
+
+  return PathStepResult.eBounceDone;
 }
 
 //-----------------------------------------------------------------------
@@ -336,8 +394,12 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     // Check if we are on the first ray
     bool firstRay = (pt.surfaceDepth == 0);
 
-    // Check if we hit the infinite plane
-    bool hitInfinitePlane = checkInfinitePlaneIntersection(ray, payload, hit, frameInfo);
+    // Check if we hit the infinite plane. A shadow catcher is there for the camera alone: every
+    // other ray passes through it, so an invisible ground never comes back in a reflection or
+    // through glass, and never bounces light onto the scene.
+    const bool catcherHidesPlane = (USE_SHADOW_CATCHER != 0) && !firstRay && pushConst.shadowCatcher != nullptr
+                                   && hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneInfinitePlaneShadowCatcher);
+    bool hitInfinitePlane = !catcherHidesPlane && checkInfinitePlaneIntersection(ray, payload, hit, frameInfo);
 
     //-----------------------------------------------------------------------
     // Hitting the environment
@@ -374,6 +436,12 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
       // not depend on the bake resolution. The physical sky's is its per-ray radiance plus the disk
       // (sunDisk is non-null for that sky alone); the lighting field it replaces is the same
       // function, baked, so the two agree everywhere but in sharpness.
+      // The catcher's reflection shows the scene, not the backdrop: a ray that reached nothing
+      // brings nothing back. Only this one segment is muted -- light that reaches an *object* in
+      // the reflection still comes from the environment, and still counts.
+      if(pt.catcherMuteEnv)
+        return PathStepResult.eBreak;
+
       float3     envColor;
       float      envPdf = 0.0F;  // unread on a delta bounce: the MIS weight there is 1 whatever it is
       const bool delta  = pt.lastSamplePdf == DIRAC;
@@ -411,6 +479,10 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
       return PathStepResult.eBreak;
     }
 
+    // The muted segment reached the scene, which is what it was allowed to show: from here the
+    // path is an ordinary one again, environment included.
+    pt.catcherMuteEnv = false;
+
     GltfShadeMaterial* materials     = pushConst.gltfScene->materials;
     GltfTextureInfo*   texInfos      = pushConst.gltfScene->textureInfos;
     int                materialIndex = -1;
@@ -424,9 +496,29 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     //-----------------------------------------------------------------------
     if(hitInfinitePlane)
     {
+#if USE_GUIDE_SHADER
+      // shadeInfinitePlane turns `ray` into the continuation ray when the catcher reflects, so the
+      // direction the camera looked along is kept for the guides below (nothing else needs it, and
+      // the variants without guides do not carry it across the call).
+      const float3 viewDirection = ray.Direction;
+#endif
       const PathStepResult planeStep = shadeInfinitePlane(raytracer, hit, payload, worldFoot, firstRay, ray, pt, seed, mat);
       if(planeStep != PathStepResult.eSurfaceHit)
+      {
+        // The catcher leaves the shading path early, but geometrically it is still a surface at a
+        // finite distance, and the denoisers have to be told so. Left to the miss defaults it
+        // reaches DLSS as sky -- far depth, the sky's motion, a zero normal and no albedo -- and
+        // the shadow on it crawls and flickers, since none of its history lines up.
+        if(firstRay && pt.catcherHit)
+        {
+          RayDesc viewRay = ray;
+#if USE_GUIDE_SHADER
+          viewRay.Direction = viewDirection;
+#endif
+          captureFirstHit(hit, mat, viewRay, payload, renderNode, /*hitInfinitePlane=*/true, /*materialIndex=*/-1, pt);
+        }
         return planeStep;
+      }
     }
     //-----------------------------------------------------------------------
     // Hitting the mesh
@@ -790,8 +882,10 @@ SampleResult pathTrace(IRaytracer raytracer, RayDesc ray, inout uint seed)
     PathStepResult step   = pathTraceOneBounce(raytracer, ray, seed, pt, bounce);
     if(step == PathStepResult.eBreak)
       break;
-    if(step == PathStepResult.eVolumeContinue || step == PathStepResult.eEarlyContinue)
+    if(step == PathStepResult.eVolumeContinue)
       continue;
+    // eBounceDone falls through: `bounce` was never filled, so no shadow ray is traced, and the
+    // segment still costs a bounce and faces Russian roulette like any other.
 
     //-----------------------------------------------------------------------
     // Tracing the shadow ray
@@ -873,7 +967,10 @@ SampleResult pathTrace(IRaytracer raytracer, RayDesc ray, inout uint seed)
 // This function samples a pixel (trace a path of rays through the scene)
 // and returns the result
 //-----------------------------------------------------------------------
+// cameraRayDirection returns the direction the sample was actually traced along, aperture
+// included; the catcher reads it to evaluate the background its pixel shows.
 SampleResult samplePixel(IRaytracer raytracer,
+                         out float3 cameraRayDirection,
                          inout uint seed,
                          float2     samplePos,
                          float2     subpixelJitter,
@@ -901,6 +998,8 @@ SampleResult samplePixel(IRaytracer raytracer,
     ray.Origin += randomAperturePos;
     ray.Direction = finalRayDir;
   }
+
+  cameraRayDirection = ray.Direction;
 
   SampleResult sampleResult = pathTrace(raytracer, ray, seed);
 
@@ -935,7 +1034,16 @@ float2 gaussianSubpixelJitter(inout uint seed)
 void addDenoiserGuides(SampleResult sampleResult, inout float3 albedoSum, inout float3 normalSum)
 {
   float3 albedo = sampleResult.guideOutput.albedo.xyz;
-  if(sampleResult.radiance.w <= 0.0f)
+  if(sampleResult.catcherHit)
+  {
+    // The catcher is not a surface: what its pixel shows is the backdrop scaled by the ratio, and
+    // processPixel adds that once the frame's sums are in. Neither the plane's own base colour
+    // (which captureFirstHit left here for the depth and normal guides) nor the radiance a
+    // reflection off it may carry is that colour, and counting either would put two albedos on
+    // the same pixel.
+    albedo = float3(0.0f);
+  }
+  else if(sampleResult.radiance.w <= 0.0f)
   {
     const float3 background = max(sampleResult.radiance.xyz, float3(0.0f));
     const float  maxComp    = max(background.x, max(background.y, background.z));
@@ -945,6 +1053,21 @@ void addDenoiserGuides(SampleResult sampleResult, inout float3 albedoSum, inout 
   normalSum += sampleResult.guideOutput.normalRoughness.xyz;
 }
 #endif  // USE_GUIDE_SHADER
+
+// Shadow catcher: the per-channel ratio of what the ground received to what it would have received
+// with nothing in the way, formed from the two sums -- their sample count cancels, so neither is
+// averaged first. Where the ground was lit by (almost) nothing there is no evidence of a change,
+// so the neutral 1 leaves the background as it is, which is also what an empty scene gives
+// everywhere. The threshold is relative to the brightest channel, so exposure does not move it.
+float3 shadowCatcherRatio(float3 visible, float3 reference)
+{
+  const float minRef = max(reference.x, max(reference.y, reference.z)) * 1e-4f;
+  float3      ratio  = float3(1.0f);
+  ratio.x            = (reference.x > minRef) ? visible.x / reference.x : 1.0f;
+  ratio.y            = (reference.y > minRef) ? visible.y / reference.y : 1.0f;
+  ratio.z            = (reference.z > minRef) ? visible.z / reference.z : 1.0f;
+  return max(ratio, float3(0.0f));
+}
 
 //-----------------------------------------------------------------------
 // Per-pixel accumulation and GBuffer output
@@ -996,14 +1119,48 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
   // A frame DLSS denoises gets 1 (DLSS does its own temporal accumulation); with OptiX or OIDN also
   // on, the frames after DLSS's frame 0 get Auto SPP's or ptSamples' count. One call site for all of
   // them: a first sample outside the loop and the others inside would inline the path tracer twice.
-  SampleResult sampleResult = {};
+  // Nothing accumulated yet (the first frame, or the first after DLSS's frame 0): replace the value
+  // in the buffer, never weigh it by 0, which an infinite value would turn into NaN
+  const bool replaceAccum =
+      firstFrame || pushConst.totalSamples == 0 || hasFlag(pushConst.flags, PathtracerFlags::ePtUseDlss);
+
+  // Shadow catcher: the samples of this frame add to the pixel's sums as they are traced, so the
+  // pixel has to be named, and its sums cleared, before the first of them.
+  const bool hasCatcher = (USE_SHADOW_CATCHER != 0) && pushConst.shadowCatcher != nullptr;
+  float      catcherSamplesBefore = 0.0f;  // to tell this frame's catcher samples from the earlier ones
+  if(hasCatcher)
+  {
+    g_shadowCatcherPixel = uint(samplePos.y) * pushConst.renderSize.x + uint(samplePos.x);
+    if(replaceAccum)
+    {
+      pushConst.shadowCatcher[g_shadowCatcherPixel].visible    = float4(0.0f);
+      pushConst.shadowCatcher[g_shadowCatcherPixel].reference  = float4(0.0f);
+      pushConst.shadowCatcher[g_shadowCatcherPixel].background = float4(0.0f);
+    }
+    else
+    {
+      catcherSamplesBefore = pushConst.shadowCatcher[g_shadowCatcherPixel].visible.w;
+    }
+  }
+
+  float3       catcherDirection = float3(0.0f);  // of the last sample that landed on the catcher
+  SampleResult sampleResult      = {};
   for(int s = 0; s < max(pushConst.numSamples, 1); s++)
   {
     if(s > 0)
       subpixelJitter = gaussianSubpixelJitter(seed);  // the same pixel filter as the first sample
-    sampleResult = samplePixel(raytracer, seed, samplePos, subpixelJitter, imageSize, pushConst.frameInfo->projInv,
-                               pushConst.frameInfo->viewInv, pushConst.focalDistance, pushConst.aperture);
+    float3 sampleDirection;
+    sampleResult = samplePixel(raytracer, sampleDirection, seed, samplePos, subpixelJitter, imageSize,
+                               pushConst.frameInfo->projInv, pushConst.frameInfo->viewInv, pushConst.focalDistance,
+                               pushConst.aperture);
     pixelColor += sampleResult.radiance;
+    // The background behind the catcher is evaluated once a frame rather than once a sample: the
+    // sums already count the samples, and the subpixel jitter moves this direction from frame to
+    // frame, so the accumulation still averages it over the pixel. Kept off the path, where
+    // evaluating it cost as much again as the sums do. The direction is the sample's own, so a
+    // ray bent by the aperture shows the backdrop depth of field puts behind it.
+    if(USE_SHADOW_CATCHER != 0 && sampleResult.catcherHit)
+      catcherDirection = sampleDirection;
 #if USE_GUIDE_SHADER
     if(denoiserGuides)
     {
@@ -1031,7 +1188,9 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
   // Written to two targets: outDepth (main GBuffer, full viewport resolution, frame 0 only)
   // and eDlssDepth (DLSS guide buffer, DLSS render resolution, every frame when DLSS active).
   // Both use the same NDC value but the images differ in resolution.
-  const bool hasSolidHit = sampleResult.radiance.w > 0.0f;
+  // The catcher is not solid -- its alpha is the matte, and that stays -- but its depth and its
+  // motion are the ground plane's. Reprojecting it as sky is what makes DLSS flicker on it.
+  const bool hasSolidHit = sampleResult.radiance.w > 0.0f || sampleResult.catcherHit;
   float4     clipPos =
       hasSolidHit ? mul(float4(sampleResult.hitPosition, 1.0), pushConst.frameInfo->viewProjMatrix) : float4(0, 0, 1, 1);
   float ndcDepth = hasSolidHit ? (clipPos.z / clipPos.w) : 1.0f;
@@ -1045,10 +1204,80 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
     outDepth[int2(samplePos)]                                  = ndcDepth;
   }
 
+  // The catcher's share of the albedo guide: its samples add nothing to albedoSum (they are not a
+  // surface), so the colour they do show is put back here, normalized as a miss pixel's is. The
+  // shadow is deliberately left out of it -- an albedo guide is what a denoiser divides the image
+  // by, so a ratio in it is a guide that carries the very noise it is meant to steady. Measured
+  // both ways: with the matte in the guide DLSS keeps the shadow's shape and its grain with it;
+  // without, it smooths both, and the shadow reads a little lighter than the accumulated render.
+  // The clean one is the one to look at.
+  float3 catcherGuideAlbedo = float3(0.0f);
+
   // Saving result
-  // Nothing accumulated yet (the first frame, or the first after DLSS's frame 0): replace the value in
-  // the buffer, never weigh it by 0, which an infinite value would turn into NaN
-  if(firstFrame || pushConst.totalSamples == 0 || hasFlag(pushConst.flags, PathtracerFlags::ePtUseDlss))
+  if(hasCatcher)
+  {
+    // The ratio is only meaningful once its two halves are accumulated, so with a catcher the
+    // accumulation moves into the catcher's buffer and the result image holds the composed image
+    // alone. The sums the samples just wrote are already there; the path radiance, which only this
+    // function sees, is averaged into it here. A frame DLSS renders replaces all of it like the
+    // colour: the ratio is then that frame's, and DLSS denoises the composed result as it does any
+    // other one-sample image. The sums are a screen-space history with no reprojection, so keeping
+    // them across a DLSS frame would stand still where the image moves: stale at the horizon, and
+    // frozen into a pattern DLSS can no longer average away.
+    ShadowCatcherPixel px = pushConst.shadowCatcher[g_shadowCatcherPixel];
+
+    // What the camera sees behind the catcher, weighted by the catcher samples this frame, so the
+    // sum stays in step with the two the path wrote. One evaluation a frame instead of one a
+    // sample: on the path it cost as much again as the sums themselves.
+    const float catcherSamplesNow   = px.visible.w - catcherSamplesBefore;
+    float3      catcherBackgroundNow = float3(0.0f);
+    if(catcherSamplesNow > 0.0f)
+    {
+      catcherBackgroundNow = evalCameraBackground(catcherDirection, pushConst.frameInfo);
+      px.background.rgb += catcherBackgroundNow * catcherSamplesNow;
+    }
+
+    if(replaceAccum)
+    {
+      px.radiance     = float4(pixelColor.rgb, pixelColor.a);
+      px.background.w = float(pushConst.numSamples);
+    }
+    else
+    {
+      const float total = float(pushConst.totalSamples + pushConst.numSamples);
+      const float wOld  = float(pushConst.totalSamples) / total;
+      const float wNew  = float(pushConst.numSamples) / total;
+      px.radiance       = px.radiance * wOld + float4(pixelColor.rgb, pixelColor.a) * wNew;
+      px.background.w += float(pushConst.numSamples);
+    }
+    pushConst.shadowCatcher[g_shadowCatcherPixel].background = px.background;
+    pushConst.shadowCatcher[g_shadowCatcherPixel].radiance   = px.radiance;
+
+    // Compose: everything the paths saw, plus the background scaled by what the scene took from
+    // the ground in front of it. Coverage averages like the background, so an edge where the
+    // catcher meets an object blends without a separate weight.
+    const float3 ratio    = shadowCatcherRatio(px.visible.rgb, px.reference.rgb);
+    const float  coverage = (px.background.w > 0.0f) ? px.visible.w / px.background.w : 0.0f;
+    const float3 avgBackground = (px.visible.w > 0.0f) ? px.background.rgb / px.visible.w : float3(0.0f);
+
+    // One alpha cannot carry a coloured shadow: for a transparent background the shadow is written
+    // as its luminance, as the compositing renderers do, and the colour survives in RGB.
+    const float shadowAlpha = coverage * (1.0f - dot(ratio, float3(0.2126f, 0.7152f, 0.0722f)));
+
+    const float3 catcherColor = avgBackground * coverage * ratio;
+    outImages[int(OutputImage::eResultImage)][int2(samplePos)] =
+        float4(px.radiance.rgb + catcherColor, saturate(px.radiance.w + shadowAlpha));
+
+    // From this frame's catcher samples, not the accumulated coverage above: the guide has its own
+    // accumulation below, and a term already averaged over the history would be averaged twice --
+    // and mixed with an albedoSum that is this frame's. Under DLSS the two are the same thing,
+    // since the sums are that frame's.
+    const float frameCoverage = catcherSamplesNow / float(max(pushConst.numSamples, 1));
+    const float maxComp = max(catcherBackgroundNow.x, max(catcherBackgroundNow.y, catcherBackgroundNow.z));
+    if(maxComp > 0.0f)
+      catcherGuideAlbedo = saturate(catcherBackgroundNow / maxComp) * frameCoverage;
+  }
+  else if(replaceAccum)
   {
     outImages[int(OutputImage::eResultImage)][int2(samplePos)] = pixelColor;
   }
@@ -1088,7 +1317,10 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
     outImages[int(OutputImage::eDlssDepth)][int2(samplePos)]           = float4(guideDepth);
     outImages[int(OutputImage::eDlssMotion)][int2(samplePos)]          = float4(motionVec, 0, 0);
     outImages[int(OutputImage::eDlssNormalRoughness)][int2(samplePos)] = sampleResult.guideOutput.normalRoughness;
-    outImages[int(OutputImage::eDlssAlbedo)][int2(samplePos)]          = sampleResult.guideOutput.albedo;
+    // A catcher sample carries the plane's base colour, which is not what the pixel shows: the
+    // pixel shows the backdrop. Hand DLSS that instead, so demodulation leaves it the shadow.
+    outImages[int(OutputImage::eDlssAlbedo)][int2(samplePos)] =
+        sampleResult.catcherHit ? float4(catcherGuideAlbedo, 1.0f) : sampleResult.guideOutput.albedo;
     outImages[int(OutputImage::eDlssSpecAlbedo)][int2(samplePos)] = float4(sampleResult.guideOutput.specularAlbedo.xyz, 1.0f);
     outImages[int(OutputImage::eDlssSpecularHitDist)][int2(samplePos)] = float4(sampleResult.guideOutput.specularHitDist);
     outImages[int(OutputImage::eNrMask)][int2(samplePos)] = float4(sampleResult.guideOutput.nrMask);
@@ -1102,7 +1334,7 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
     // so their edges are anti-aliased (and blurred by depth of field) the same way. They have their
     // own sample count: they restart when the denoiser is turned on, while the color goes on. Each
     // denoiser converts them to what it reads.
-    const float3 albedo = albedoSum / float(guideCount);
+    const float3 albedo = albedoSum / float(guideCount) + catcherGuideAlbedo;
     const float3 normal = normalSum / float(guideCount);
     const int2   pixel  = int2(samplePos);
     if(firstFrame || pushConst.guideSamples == 0)

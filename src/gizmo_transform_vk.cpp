@@ -25,6 +25,7 @@
 //
 
 #include "gizmo_transform_vk.hpp"
+#include <volk.h>
 
 #ifndef NDEBUG
 #include <imgui.h>

@@ -30,6 +30,7 @@ C++20. Host and device share structs via `shaders/shaderio.h`.
 | KHR_interactivity behavior graphs: node execution, event wiring, coverage status | [docs/interactivity.md](docs/interactivity.md) |
 | Beta caustics, a guide for newcomers: why, how it works step by step (photons, splats, the photon map, the partition, the aim, the grid, the gather), settings, what was measured, ideas to improve it | [docs/caustics.md](docs/caustics.md) |
 | Sky models: physical atmosphere, gradient, units and calibration, the sun, glTF mapping | [docs/sky.md](docs/sky.md) |
+| The shadow catcher: the ratio estimator, what cancels, the alpha matte, what it does not reproduce yet | [docs/shadow_catcher.md](docs/shadow_catcher.md) |
 | The path tracer shader for newcomers, function by function (`processPixel` → `pathTrace` → `pathTraceOneBounce`): payload, hit state, environment MIS, light choice, lobes, evaluation vs sampling, the shadow ray, volumes | [docs/pathtracer_walkthrough.md](docs/pathtracer_walkthrough.md) |
 | The math of `bsdf::evaluateMis` and `bsdf::sample` (value, pdf, weight, L, event), field by field, with the core (Lambert + GGX + Fresnel), each `KHR_materials_*` extension as a change to a lobe, and what we add beyond the specification; math, source link and function for every formula | [docs/khronos_pbr_implementation.md](docs/khronos_pbr_implementation.md) |
 | Details behind that guide: mirror-only materials, volume transport and the path estimator, the thin-film model, the rasterizer, tests and known gaps, the reference algorithm | [docs/khronos_pbr_appendices.md](docs/khronos_pbr_appendices.md) |
@@ -104,8 +105,10 @@ with the code, the code wins (fix the doc — see "Keep the docs true").
   (OIDN runs on Vulkan compute through the prebuilt [vk_oidn](https://github.com/nvpro-samples/vk_oidn) package).
   `src/denoiser_handoff*` blends from DLSS-RR's image to OptiX / OIDN's when both are on
   ([docs/denoising.md](docs/denoising.md#dlss-hand-off)).
-- `src/gizmo_*` — transform gizmo, grid, overlays. `src/ui_viewport_icons.*` draws the lights and cameras as
-  glyphs (ImGui draw list).
+- `src/gizmo_*` — transform gizmo, grid, and the overlay (`gizmo_overlay_vk` draws layers of `OverlayList`s,
+  segments and shapes placed, projected and widened on the GPU, in the world or anchored at a size in pixels; the
+  bounding volumes are its first layer, built by `gltf_bounding_volume_lines` (each shape stored once, drawn per volume
+  as an instance), and the light and camera glyphs its second, built and picked by `gizmo_node_icons`).
 - `shaders/*.slang` + `shaders/shaderio.h` — GPU code and host/device structs.
 
 ## Invariants — do not break these
@@ -201,6 +204,7 @@ you are expected to keep them that way:
 | DLSS/OptiX/OIDN, motion-vector / jitter / reset behavior | [docs/denoising.md](docs/denoising.md) |
 | A sky model, its units, the sun, or the `OMI_environment_sky` mapping | [docs/sky.md](docs/sky.md) |
 | The flow of `shaders/gltf_pathtrace.slang` (a step of the bounce, the loop, `PathStepResult`, `BounceScratch`, the payload) | [docs/pathtracer_walkthrough.md](docs/pathtracer_walkthrough.md); its figures are `docs/images/pathtracer/generate_figures.mjs` |
+| The shadow catcher (the infinite plane's catching mode, its estimator or its alpha) | [docs/shadow_catcher.md](docs/shadow_catcher.md) |
 | The BSDF (lobes, weights, sampling, MIS) or a material extension's evaluation | [docs/khronos_pbr_implementation.md](docs/khronos_pbr_implementation.md) (section 3 is the two calls; [the appendices](docs/khronos_pbr_appendices.md) hold the tests and the rest) |
 | Environment sources, the sky bake, or the lighting/background split | [docs/developer.md](docs/developer.md) + [docs/user-guide.md](docs/user-guide.md) |
 | glTF 2.1 external-asset load/save/edit behavior | [docs/external_assets.md](docs/external_assets.md) |

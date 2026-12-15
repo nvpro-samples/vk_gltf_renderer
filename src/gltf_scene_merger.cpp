@@ -59,6 +59,7 @@ IndexRemapping computeOffsets(const tinygltf::Model& baseModel)
   o.skins       = static_cast<int>(baseModel.skins.size());
   o.cameras     = static_cast<int>(baseModel.cameras.size());
   o.animations  = static_cast<int>(baseModel.animations.size());
+  o.shapes      = static_cast<int>(baseModel.shapes.size());
   o.lights      = 0;
   if(baseModel.extensions.count(KHR_LIGHTS_PUNCTUAL_EXTENSION_NAME))
   {
@@ -365,6 +366,19 @@ static void remapAndAppendCameras(tinygltf::Model& base, const tinygltf::Model& 
   }
 }
 
+// The shapes are appended as they are, except the mesh shapes (convexMesh, mesh): they name a mesh, which moves with
+// the meshes of the imported file.
+static void appendShapes(tinygltf::Model& base, const tinygltf::Model& imported, const IndexRemapping& offsets)
+{
+  for(tinygltf::Shape shape : imported.shapes)
+  {
+    for(tinygltf::MeshShape* meshShape : {&shape.convexMesh, &shape.mesh})
+      if(meshShape->mesh >= 0)
+        meshShape->mesh += offsets.meshes;
+    base.shapes.push_back(std::move(shape));
+  }
+}
+
 static void remapAndAppendNodes(tinygltf::Model& base, const tinygltf::Model& imported, const IndexRemapping& offsets)
 {
   for(const auto& node : imported.nodes)
@@ -524,6 +538,7 @@ static void appendResourcesAndExtensions(tinygltf::Model&       base,
   if(withNodes)
     remapAndAppendSkins(base, imported, offsets);
   remapAndAppendCameras(base, imported);
+  appendShapes(base, imported, offsets);
   if(withNodes)
     remapAndAppendNodes(base, imported, offsets);
   remapAndAppendAnimations(base, imported, offsets, withNodes);
@@ -605,6 +620,8 @@ void SceneMerger::remapNodeResources(tinygltf::Node& n, const IndexRemapping& of
     n.mesh += offsets.meshes;
   if(n.camera >= 0)
     n.camera += offsets.cameras;
+  if(n.boundingVolume.shape >= 0)
+    n.boundingVolume.shape += offsets.shapes;
   if(n.extensions.count(KHR_LIGHTS_PUNCTUAL_EXTENSION_NAME))
   {
     tinygltf::Value& ext = n.extensions[KHR_LIGHTS_PUNCTUAL_EXTENSION_NAME];

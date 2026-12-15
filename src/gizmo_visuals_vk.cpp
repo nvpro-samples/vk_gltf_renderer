@@ -25,6 +25,7 @@
 //
 
 #include "gizmo_visuals_vk.hpp"
+#include <volk.h>
 
 #include <nvvk/debug_util.hpp>
 #include <nvvk/check_error.hpp>
@@ -73,6 +74,14 @@ void VisualHelpers::init(const Resources& res)
   };
   grid.init(gridHelperRes);
 
+  OverlayVk::Resources overlayRes = {
+      .app                       = res.app,
+      .alloc                     = res.alloc,
+      .device                    = res.device,
+      .helperDescriptorSetLayout = transform.getDescriptorSetLayout(),
+  };
+  overlay.init(overlayRes);
+
   LOGI("VisualHelpers initialized\n");
 }
 
@@ -83,6 +92,7 @@ void VisualHelpers::deinit()
 
   transform.deinit();
   grid.deinit();
+  overlay.deinit();
 
   m_app     = nullptr;
   m_alloc   = nullptr;
@@ -111,7 +121,7 @@ bool VisualHelpers::shouldRender() const
   bool gridVisible  = grid.isVisible();
   bool gizmoVisible = transform.isAttached();
 
-  return gridVisible || gizmoVisible;
+  return gridVisible || gizmoVisible || overlay.hasContent();
 }
 
 void VisualHelpers::render(VkCommandBuffer  cmd,
@@ -166,6 +176,9 @@ void VisualHelpers::render(VkCommandBuffer  cmd,
 
   // Grid renders behind gizmo
   grid.renderRaster(cmd, m_helperDescriptorSet, viewMatrix, unclippedProj, viewportSize, depthBufferSize);
+
+  // The overlay uses the scene's own projection, so that its depth compares with the scene depth
+  overlay.renderRaster({cmd, m_helperDescriptorSet, viewMatrix, projMatrix, viewportSize, depthBufferSize});
 
   // Gizmo renders on top
   transform.renderRaster(cmd, m_helperDescriptorSet, viewMatrix, unclippedProj, viewportSize, depthBufferSize);

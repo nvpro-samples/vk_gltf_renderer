@@ -137,6 +137,7 @@ private:
   // TAB RENDERING
   //==================================================================================================
   void renderAssetInfoTab();
+  void renderAssetThumbnail();  // glTF 2.1 asset.thumbnail (or its placeholder) and the Capture button
   void renderSceneGraphTab();
   void collapseTree();  // forget every open row: retire the tree's id scope and the open-row caches
 
@@ -285,6 +286,7 @@ private:
   std::vector<int> m_materialPrimRefs;  // per material: primitive references (0 => safe to delete)
   std::vector<int> m_imageRefs;         // per image: textures referencing it
   std::vector<int> m_samplerRefs;       // per sampler: textures referencing it
+  std::vector<int> m_shapeRefs;         // per shape: node bounding volumes using it
 
   // Rename modal state for the Elements list (routes through the active descriptor's rename handler).
   int  m_elementRenameIndex       = -1;

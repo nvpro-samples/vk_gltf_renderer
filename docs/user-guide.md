@@ -62,7 +62,7 @@ Focal Distance only with Auto Focus off. FireFly Clamp resets to Auto.
 | **Auto SPP**            | Adaptive sampling: sets the samples per frame for a target (Performance Target). Interactive, Balanced, Quality and Max Quality aim at a frame rate: after each camera move the count climbs by one per frame until the path-trace GPU time reaches the target, then holds while the view is still (it steps down if frames run over). Changing the Rendering Pipeline, Use SER or Optimize Shader (or reloading the shaders) starts the climb again, so the change in throughput shows. The status next to the checkbox says whether it is climbing or held; the Samples per Frame slider shows the count traced. Max Throughput (the headless default) searches the samples per frame that render fastest, for offline renders. See [Benchmarking](benchmarking.md).                                                                                                                                                                                                                                                                                                                                   |
 | **Aperture**            | Depth-of-field lens aperture. Set to 0 for a pinhole camera (everything in focus).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | **Auto Focus**          | Automatically sets the focal distance to the camera's interest point (double-click an object to set).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| **Infinite Plane**      | Adds an infinite ground plane with optional **Shadow Catcher** mode. When enabled, the plane subtracts light from the environment and adds only shadows and reflections — ideal for product shots. Surface properties (color, roughness, metallic) are adjustable.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| **Infinite Plane**      | Adds an infinite ground plane with optional **Shadow Catcher** mode. Catching, the plane is invisible and keeps only what the scene takes from the light reaching it, so the environment stays exactly as it was wherever nothing casts a shadow — ideal for product shots. The shadow is also written to the alpha channel, so a saved image composites onto another backdrop. While it catches, the plane's colour, roughness and metallic drive its reflection of the scene, which **Catcher Reflections** turns off when the extra ray is not worth it; see [shadow_catcher.md](shadow_catcher.md). Surface properties (color, roughness, metallic) are adjustable.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 The **status bar** along the bottom of the window (View > Status Bar) reports the active renderer; with the path tracer ([the rasterizer's](#rasterizer) is below), on the left, the accumulation as a bar with its samples per pixel (spp) out of **Max Samples** (the window title shows the same count; frames carry a varying number of samples, so samples, not frames, measure image quality), then the path-trace GPU time, the samples per frame and the throughput in MSPP/s. On the right, the denoisers that are on (the one whose image is showing in the normal text color, the others dimmed; with DLSS-RR and OptiX or OIDN together, DLSS-RR shows while the view changes), the resolution (the path tracer's, then the output's while DLSS or OptiX's Upscale 2X upscales between them), and which shader renders. Hover a figure for what it measures.
 
@@ -429,6 +429,42 @@ the view. The lightbulb button in the top row of icons, or **View > Light & Came
 the glyphs of all lights and cameras, and the choice is remembered. The selected one is always drawn. A scene
 with very many lights draws the first few hundred of them.
 
+### Bounding volumes (glTF 2.1)
+
+**View > Bounding Volume of Selection** (on by default) draws the `node.boundingVolume` of the selected node, whether it was
+selected in the Scene Browser or by a click in the viewport. **View > All Bounding Volumes** draws those of every node
+as wireframes (box, sphere, capsule, cylinder), colored by their depth in the hierarchy: the outermost volumes first, each nested level in
+another color. A volume behind geometry is drawn fainter. The choice is remembered, and the overlay is not part
+of headless renders.
+
+The **Shapes** tab of the Scene Browser's Elements lists the shapes of the file's top-level `shapes` array with their
+type and the number of node volumes that use each. Selecting one shows it in the Inspector, where its type and the
+parameters of that type can be edited -- a box's size, a radius, a height, a plane's extents or whether it is infinite,
+the mesh a `mesh` or `convexMesh` shape uses -- with links below to the nodes that use it. A shape has no placement of
+its own and is not visible geometry, so nothing of it is drawn except through a node's bounding volume, and an edit
+here changes it for every node that shares it.
+
+The Inspector's **BOUNDING VOLUME** section on a node edits its volume. A volume does not hold a shape: it names one of
+the file's top-level shapes by index, so the section's first row is a link to that shape's own page. Below it are the
+shape's type (box or sphere, the types glTF 2.1 supports for bounding volumes), the same parameter rows as the Shapes
+tab, and the volume's translation, rotation and scale in the node's space. **Add** makes a box around the node's
+content, **Recalculate** refits the shape to it (and resets the placement), **Remove** deletes the volume. Adding a
+volume, or editing one whose shape other nodes share, adds an entry to the top-level `shapes` array -- which is why
+editing a node's volume never changes another node's, unlike editing the shape itself in the Shapes tab. Every change
+is undoable, and a drag is one step. The section is the same whether the node is selected in the list or by a click in
+the viewport.
+
+**Tools > Create Bounding Volumes** fills the whole scene in one pass: every node whose content has none gets a box
+volume, the node's bounds in its own space, which also enclose the volumes of its children. Volumes already authored
+are kept, and the box follows what the scene actually draws: a node repeated by `EXT_mesh_gpu_instancing` is boxed
+around all of its instances, and a node placing a referenced asset around the content that asset draws, whether that
+is an instance set or copied nodes. Nodes a referenced asset owns are read-only, so they are left alone -- their
+content is in the box of the placing node, which you can edit and which a save keeps. The
+pass is one undo step, so Ctrl+Z takes every volume it wrote back out. What it writes is part of the scene from then
+on: the overlay draws it, the Inspector edits it, and a save stores it -- which makes the file glTF 2.1 (the usual
+version prompt appears for a 2.0 scene). Bounds come from the meshes' bind pose, so animated or skinned content may
+leave them.
+
 ### Copy / Restore / Save
 
 ![](images/cam_2.png)
@@ -681,6 +717,20 @@ scenes), and
 - **File > Save / Save As** writes the modified scene to `.gltf` or `.glb`, including all edits (transforms, hierarchy changes, material tweaks, merged content, image copying). The file is marked glTF 2.1 only when it uses a 2.1 feature (such as external assets); otherwise it is saved as 2.0, so older viewers can open it. Files of a newer glTF 2.x open, but the parts the renderer doesn't know are not kept when you save.
 - **Tools > Compact Scene** removes orphaned resources (unused meshes, materials, textures, images, accessors, buffer views, buffers) left behind by delete/merge operations and consolidates all geometry into a single buffer — reduces file size, cleans up the model, and collapses the extra buffers that editor operations (e.g. adding a primitive) leave behind. Pre-baked `EXT_mesh_opacity_micromap` data is preserved through compaction so OMM coverage survives the save/compact workflow.
 
+### Thumbnail (glTF 2.1)
+
+A glTF 2.1 file can name one of its images as `asset.thumbnail`, a picture that previews the asset without loading
+it. The Scene Browser's **Asset Info** shows it under the generator and copyright; an image the renderer cannot read
+(the format is free, so it may be one it cannot decode) shows a placeholder instead. The thumbnail is not a texture, so it
+is not in the render; if a material also uses the same image, that material still shows it.
+
+**Capture** in Asset Info makes the current viewport the thumbnail, scaled to the size next to it (the longer side,
+in pixels) and encoded as WebP (the default) or PNG; both choices are remembered. The grid, gizmo and bounding volumes are in the
+picture, the light and camera glyphs are not. It is one undo step, and a save writes it into the file. Because
+`asset.thumbnail` is a glTF 2.1 property, that save is a glTF 2.1 file (the usual version prompt appears for a 2.0
+scene). A thumbnail the file already had stays in the file; if a material uses it, it keeps rendering, otherwise delete it in
+Elements > Images (the current thumbnail itself cannot be deleted there).
+
 ### Visibility
 
 Any node can be toggled visible/hidden from the hierarchy or the Inspector's **Visible** checkbox. Visibility propagates to children, is reflected in both renderers immediately, and can be animated (`visible` animation path, or a `KHR_animation_pointer` to the node). It is the core glTF 2.1 `node.visible` property: a loaded `KHR_node_visibility` extension is converted into it, and a save that has a hidden node declares glTF 2.1.
@@ -832,7 +882,7 @@ Press **Ctrl+Shift+R** or use `Tools > Reload Shaders` to hot-reload all Slang s
 
 | Action | Shortcut | Description |
 |---|---|---|
-| **Save Image** | `Ctrl+Alt+I` | Save the current tonemapped render to a PNG file (alpha channel preserved for compositing). |
+| **Save Image** | `Ctrl+Alt+I` | Save the current tonemapped render to a PNG file (alpha channel preserved for compositing), without the light and camera glyphs. |
 | **Save Screen Image** | `Ctrl+Alt+Shift+I` | Save a screenshot of the full application window including UI. |
 
 Both are also available from **File > Save Image** and **File > Save Screen Image**.

@@ -40,6 +40,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "gltf_bounding_volumes.hpp"  // BoundingVolumeState
 #include "gltf_scene_editor.hpp"  // PrimitiveKind, PrimitiveParams, ModelTailSizes, SceneGraphSnapshot
 
 // Forward declarations
@@ -302,6 +303,88 @@ private:
   nvvkgltf::Scene& m_scene;
   int              m_nodeIndex  = -1;
   bool             m_newVisible = true;
+};
+
+//--------------------------------------------------------------------------------------------------
+// SetBoundingVolumeCommand - Undo/redo for a node's glTF 2.1 bounding volume: adding, editing (shape,
+// translation, rotation, scale), recalculating or removing it. Holds the volume and its shape before and after
+// as values, so it does not depend on shape indices, which the model may reuse between nodes.
+//--------------------------------------------------------------------------------------------------
+
+class SetBoundingVolumeCommand : public ICommand
+{
+public:
+  // `before` is the state the node had when the edit began, `after` what it has now (already applied or not:
+  // execute() applies it either way).
+  SetBoundingVolumeCommand(nvvkgltf::Scene& scene, int nodeIndex, nvvkgltf::BoundingVolumeState before, nvvkgltf::BoundingVolumeState after);
+
+  void                      execute() override { apply(m_after); }
+  void                      undo() override { apply(m_before); }
+  [[nodiscard]] std::string description() const override;
+
+private:
+  void apply(const nvvkgltf::BoundingVolumeState& state);
+
+  nvvkgltf::Scene&              m_scene;
+  int                           m_nodeIndex = -1;
+  nvvkgltf::BoundingVolumeState m_before;
+  nvvkgltf::BoundingVolumeState m_after;
+};
+
+//--------------------------------------------------------------------------------------------------
+// CreateBoundingVolumesCommand - Undo/redo for Tools > Create Bounding Volumes: the one pass that gives every
+// node whose content has none a glTF 2.1 bounding volume. Holds what the pass wrote (nvvkgltf::AddedBoundingVolumes),
+// which is all it takes to undo: the pass only adds, so undo clears the volume of each node it named and drops the
+// shapes it appended -- the tail of the array.
+//
+// That they are the tail is the stack's doing: history is linear, so every command made after this one has been
+// undone before this one is, and each of those restores the shapes array as it was rather than an equivalent of
+// it (see setBoundingVolumeState). Shape indices therefore mean the same thing on the way back as on the way
+// out, here and in any command that holds one.
+//--------------------------------------------------------------------------------------------------
+
+class CreateBoundingVolumesCommand : public ICommand
+{
+public:
+  // `added` is what the pass just wrote to the scene's model; execute() writes it again, so the command works
+  // whether it is pushed as executed or run by the stack.
+  CreateBoundingVolumesCommand(nvvkgltf::Scene& scene, nvvkgltf::AddedBoundingVolumes added);
+
+  void                      execute() override;
+  void                      undo() override;
+  [[nodiscard]] std::string description() const override { return "Create bounding volumes"; }
+
+private:
+  nvvkgltf::Scene&               m_scene;
+  nvvkgltf::AddedBoundingVolumes m_added;
+};
+
+//--------------------------------------------------------------------------------------------------
+// EditShapeCommand - Undo/redo for one entry of the glTF 2.1 top-level `shapes` array: its type and the
+// parameters of that type. The shape is held before and after as a value, so the command does not depend on
+// what the parameters are. A shape is shared, so this changes it for every bounding volume that uses it --
+// which is what the Shapes inspector edits; a node's own volume goes through SetBoundingVolumeCommand, which
+// copies a shared shape instead.
+//--------------------------------------------------------------------------------------------------
+
+class EditShapeCommand : public ICommand
+{
+public:
+  // `before` is the shape as the edit began, `after` what it is now (already applied or not: execute() applies
+  // it either way).
+  EditShapeCommand(nvvkgltf::Scene& scene, int shapeIndex, tinygltf::Shape before, tinygltf::Shape after);
+
+  void                      execute() override { apply(m_after); }
+  void                      undo() override { apply(m_before); }
+  [[nodiscard]] std::string description() const override;
+
+private:
+  void apply(const tinygltf::Shape& shape);
+
+  nvvkgltf::Scene& m_scene;
+  int              m_shapeIndex = -1;
+  tinygltf::Shape  m_before;
+  tinygltf::Shape  m_after;
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -616,6 +699,29 @@ private:
   std::unique_ptr<tinygltf::Image>   m_image;
   std::unique_ptr<tinygltf::Texture> m_texture;
   std::string                        m_description;
+};
+
+//--------------------------------------------------------------------------------------------------
+// SetThumbnailCommand - Undo/redo for capturing the glTF 2.1 asset.thumbnail.
+//
+// SceneEditor::setThumbnail appends the new image at the tail and points asset.thumbnail at it; this command
+// (pushed via pushExecuted) undoes that: pop the image, restore the previous thumbnail index. Redo re-appends.
+//--------------------------------------------------------------------------------------------------
+
+class SetThumbnailCommand : public ICommand
+{
+public:
+  SetThumbnailCommand(nvvkgltf::Scene& scene, int previousThumbnail);
+  ~SetThumbnailCommand() override;
+
+  void                      execute() override;
+  void                      undo() override;
+  [[nodiscard]] std::string description() const override { return "Capture thumbnail"; }
+
+private:
+  nvvkgltf::Scene&                 m_scene;
+  int                              m_previous{-1};
+  std::unique_ptr<tinygltf::Image> m_image;
 };
 
 //--------------------------------------------------------------------------------------------------

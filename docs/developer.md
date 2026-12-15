@@ -55,6 +55,61 @@ depth format; `D32_SFLOAT` lacks it on AMD. There `PathTracer` binds an `R32_SFL
 instead and copies it into the depth image through a buffer (`PathTracer::cmdCopyStagedDepth`),
 since core Vulkan has no direct copy between color and depth images.
 
+### Viewport overlay
+
+What is drawn over the 3D view as lines, points or glyphs goes through one overlay (`OverlayVk`,
+`src/gizmo_overlay_vk.*`), drawn by `VisualHelpers::render` after the grid and before the transform gizmo.
+The grid (a procedural shader) and the transform gizmo (shaded triangles with picking) keep their own passes.
+
+- **A producer owns a layer**: an `OverlayList` (`src/gizmo_overlay_list.hpp`, no Vulkan) and a visible flag,
+  from `OverlayVk::addLayer()`. The list holds segments and commands; a command is a run of segments that
+  share one `OverlayStyle` (width, halo, x-ray alpha, caps) and one `OverlayAnchor`, merged the way ImGui merges
+  draw commands. The producer rebuilds the list only when its source changes. The bounding volumes
+  (`GltfRenderer::updateBoundingVolumeLines`) are the first layer, the light and camera glyphs
+  (`GltfRenderer::updateNodeIcons`) the second.
+- **Anchors keep a size in pixels.** A command is placed in the world, or anchored at a world point: `eScreen`
+  places its positions as pixel offsets from where the anchor lands on the screen (a disc, a ring), `eScaled` places
+  them as pixels at the anchor's distance along the anchor's own axes (a cone, a frustum: the orientation of the
+  node, the size of so many pixels). The GPU does it per frame, so a glyph needs no CPU work when the camera moves.
+  Sizes are pixels at the 100% display scale, which `OverlayVk::pixelScale` multiplies by the actual one
+  (`m_viewportPixelScale`, kept by the viewport UI).
+- **Shapes, not segments.** `OverlayList` builds the common shapes (arc, circle, polyline, box, arrow) in the
+  current style, so a producer describes what it shows and never tessellates. The bounding volume builder
+  (`buildBoundingVolumeLines`) appends to a list with them; it does not know Vulkan or the shaders.
+- **Templates and instances: a shape drawn many times is stored once.** `beginTemplate()` / `endTemplate()` record
+  segments that are stored but not drawn, and `addInstances()` draws that template once per `OverlayInstance` (an
+  affine matrix and a color that tints the template's) as one command. The bounding volumes use it: each shape of the
+  glTF is a template and each volume an instance, so a scene with thousands of volumes costs a matrix per volume in
+  the list and in the GPU copy, not its tessellated wireframe. Segments are numbered as they are drawn (a *draw*
+  number), which for an instanced command runs over its copies; `drawCount()`, `commandOf()` and `drawnSegment()`
+  speak in draws. The GPU still draws every segment of every copy, so what a layer may draw is limited
+  (`OverlayVk::kLimits`; `fitOverlayList` cuts a list to it, a command at a time).
+- **The GPU places, projects and widens.** One instance is one drawn segment: the vertex shader finds its
+  command in the command table (a binary search by first draw), takes the template segment and the instance when the
+  command has them, places the two ends by the command's anchor, and builds a screen-space quad; the fragment
+  shader takes the distance to the segment to give the width, the anti-aliased edge, round caps and a halo. A layer
+  is two draws, the halos of all its commands and then its lines, however many commands it has. A camera move costs
+  the CPU nothing.
+- **Picking uses the same placement.** `placeOverlaySegment` (`gizmo_overlay_list.cpp`) is the CPU twin of the
+  vertex shader's placement and near-plane cut, and `OverlayList::drawnSegment` of its instance transform and tint,
+  so `NodeIcons::pick` tests the segments exactly where they are drawn. Change one with the other.
+- **Segments behind scene geometry** are drawn at `hiddenAlpha` (x-ray) by comparing with the scene depth in
+  the fragment shader, so the overlay uses the scene's own projection, not the gizmo's unclipped one.
+- **No device waits while drawing.** Like ImGui's Vulkan backend, a layer keeps one host-visible buffer per
+  frame in flight. `nvapp::Application` waits for the frame that last used a slot before `onRender`, so that
+  slot's buffer can be rewritten or replaced in place. A slot is copied only when the list's `revision()` differs
+  from the one it holds.
+
+To add a visual, call `addLayer()` once, keep the reference, and when the visual changes `clear()` its list,
+`setStyle()`, `setAnchor()` if it follows a point, and add shapes.
+
+**Light and camera glyphs** (`NodeIcons`, `src/gizmo_node_icons.*`). Each frame `gather()` reads what the glyphs
+are made of, a few numbers per light or camera (`NodeIcons::Source`: node, orientation, color, cone angle, field of
+view), and `update()` rebuilds the list only when they differ from the last build. Light and camera properties
+have no revision of their own, so comparing what is read is the change key. The builder reads nothing but the
+sources, so nothing it uses can be left out of the comparison. Only a fixed number of lights and of cameras is read
+per frame (`kMaxIconsPerKind`).
+
 ---
 
 ## Scene Graph
@@ -191,8 +246,8 @@ src/
 │                               #   accumulation, speed, denoisers, resolution and shader state
 │                               #   (PathTracer::getStatus()), or GPU time, draws, DLSS-SR and
 │                               #   resolution (Rasterizer::getStatus())
-├── ui_viewport_icons.cpp/hpp   # Glyphs of the lights and cameras (ImGui draw list over the viewport
-│                               #   image) and click-to-select: world-space wireframes, constant pixel size
+├── gizmo_node_icons.cpp/hpp    # Glyphs of the lights and cameras as an overlay layer (anchored commands,
+│                               #   constant pixel size) and click-to-select, placed as the GPU places them
 ├── ui_commands.cpp/hpp         # Command registry: every menu/toolbar/keyboard command and its
 │                               #   key binding, and the shortcut routing (see Add a command)
 ├── ui_help.cpp/hpp             # Help menu: Keyboard & Mouse reference (live camera table,
@@ -216,6 +271,10 @@ src/
 │
 ├── gizmo_transform_vk.cpp/hpp  # 3D translate/rotate/scale gizmo
 ├── gizmo_grid_vk.cpp/hpp       # Infinite procedural grid
+├── gizmo_overlay_list.cpp/hpp  # OverlayList: what a visual wants drawn, as segments + style commands, templates drawn per instance, the shape builders and the cut to a layer's limits (no Vulkan)
+├── gizmo_overlay_vk.cpp/hpp    # OverlayVk: draws layers of OverlayLists; projection, width, AA and halo on the GPU (see Overlay below)
+├── gltf_bounding_volume_lines.cpp/hpp # The bounding volume overlay's source: each shape a template, each volume an instance
+├── gltf_bounding_volumes.cpp/hpp # Writes a box volume per node with geometry (save option)
 ├── gizmo_visuals_vk.cpp/hpp    # Helper overlay manager
 │
 ├── undo_redo.cpp/hpp           # Full undo/redo system for scene editing
@@ -255,6 +314,8 @@ shaders/
 ├── dlss_util.h                 # DLSS motion vector / guide buffer utilities
 ├── gizmo_grid.slang            # Infinite grid rendering
 ├── gizmo_grid_shaderio.h.slang # Grid shader I/O
+├── gizmo_overlay.slang         # Overlay: one quad per drawn segment, capsule distance in the fragment shader
+├── gizmo_overlay_shaderio.h.slang # Overlay shader I/O
 ├── gizmo_visuals.slang         # Transform gizmo overlays
 ├── gizmo_visuals_shaderio.h.slang # Gizmo shader I/O
 ├── optix_image_to_buffer.slang # OptiX denoiser buffer conversion

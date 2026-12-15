@@ -43,6 +43,7 @@ struct IndexRemapping
   int cameras     = 0;
   int animations  = 0;
   int lights      = 0;  // KHR_lights_punctual extension
+  int shapes      = 0;  // glTF 2.1 root shapes[] array (node.boundingVolume.shape)
   int micromaps   = 0;  // EXT_mesh_opacity_micromap root micromaps[] array
 };
 

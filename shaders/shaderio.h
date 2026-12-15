@@ -223,12 +223,11 @@ struct SceneFrameInfo
   float         envBlur;             // Level of blur for the environment map (0.0: no blur, 1.0: full blur)
   float         envIntensity = 1.f;  // Environment intensity
   float3        backgroundColor;     // Background color when using solid background
-  Visualization visualization             = Visualization::eRendered;  // Visualization mode
-  float         infinitePlaneDistance     = 0;
-  float3        infinitePlaneBaseColor    = float3(0.5, 0.5, 0.5);  // Default gray color
-  float         infinitePlaneMetallic     = 0.0;                    // Default non-metallic
-  float         infinitePlaneRoughness    = 0.5;                    // Default medium roughness
-  float         shadowCatcherDarkenAmount = 0.0;  // Non-physical shadow darkening (precomputed from darkness slider)
+  Visualization visualization          = Visualization::eRendered;  // Visualization mode
+  float         infinitePlaneDistance  = 0;
+  float3        infinitePlaneBaseColor = float3(0.5, 0.5, 0.5);  // Default gray color
+  float         infinitePlaneMetallic  = 0.0;                    // Default non-metallic
+  float         infinitePlaneRoughness = 1.0;                    // Overwritten each frame; matches Settings' default
 
   // Background field for the authored sky types. This is what a camera ray -- and a ray leaving a
   // mirror -- sees, and it is evaluated analytically per ray rather than read from the baked
@@ -361,6 +360,38 @@ struct CausticParams
   uint  gatherMax    = 0;               // Where more photons are in the disk, the disk shrinks to hold this many
 };
 
+// Shadow catcher (eSceneInfinitePlaneShadowCatcher): what one pixel accumulates for the ratio
+// estimator. The catcher keeps only what the scene does to the light reaching the ground, so the
+// path tracer builds two estimates of the ground's direct illumination -- one shadowed by the
+// scene, one not -- and processPixel divides the accumulated pair per channel. Numerator and
+// denominator have to be accumulated before they are divided, which is why none of this fits in
+// the result image. Allocated only while the catcher is on, one entry per pixel of the traced
+// region, read through PathtracePushConstant::shadowCatcher. See docs/shadow_catcher.md.
+//
+// Two of these words are written by the path itself, once per sample that lands on the catcher
+// (handleShadowCatcher), and the other two once per frame by processPixel -- which is why they are
+// float4 and not float3 + float: a sample on the hot path then touches exactly two 16-byte words.
+// Carrying the same values back through PathTracerState instead was measured at twice the cost:
+// ten floats live across every Trace() of the bounce loop weigh more on this megakernel than the
+// traffic does.
+//
+// They are sums, not running averages. The sample counts in the spare `w` say what each holds, and
+// the ratio divides by none of them: the count cancels between numerator and denominator.
+struct ShadowCatcherPixel
+{
+  // Written per sample, on the path
+  float4 visible = {0.0F, 0.0F, 0.0F, 0.0F};    // rgb: summed illumination of the catcher as the scene shadows it
+                                                // a:   samples that landed on the catcher (its coverage)
+  float4 reference = {0.0F, 0.0F, 0.0F, 0.0F};  // rgb: the same with nothing in the way
+                                                // a:   unused; the pair is written as two 16-byte words
+
+  // Written per frame, by processPixel
+  float4 background = {0.0F, 0.0F, 0.0F, 0.0F};  // rgb: summed camera-visible background behind the catcher
+                                                 // a:   samples every sum above holds
+  float4 radiance = {0.0F, 0.0F, 0.0F, 0.0F};    // rgb: accumulated path radiance of everything but that
+                                                 // background; a: the accumulated coverage of solid surfaces
+};
+
 // Push constant
 struct PathtracePushConstant
 {
@@ -385,6 +416,7 @@ struct PathtracePushConstant
   float4x4*       prevRenderNodeObjectToWorld;  // #DLSS instance motion: previous-frame objectToWorld per render node
   CameraMedium*   cameraMedium;                 // The medium camera paths start in; null when the scene has none
   CausticParams*  caustics;                     // Beta caustics (see CausticParams); null when off
+  ShadowCatcherPixel* shadowCatcher;                // Shadow catcher accumulation, one entry per pixel; null when off
 };
 
 // OptiX: copy of the images to the linear buffers it reads (optix_image_to_buffer.slang)

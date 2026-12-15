@@ -47,6 +47,7 @@
 
 
 #include "env_image_loader.hpp"
+#include "gltf_bounding_volumes.hpp"
 #include "gltf_camera_utils.hpp"
 #include "renderer.hpp"
 #include "gltf_create_tangent.hpp"
@@ -60,7 +61,6 @@
 #include "ui_interactivity.hpp"
 #include "ui_mouse_state.hpp"
 #include "ui_status_bar.hpp"
-#include "ui_viewport_icons.hpp"
 #include "version.hpp"
 
 // The window toggles: the "Windows" commands with an on/off state. The Windows menu and the toolbar
@@ -129,32 +129,27 @@ static std::function<bool()> flagIsOn(const bool& flag)
   return [&flag] { return flag; };
 }
 
-// What the viewport icons draw and pick: the camera, where the viewport image is, and the selection. The one
-// place that decides whether the glyphs are shown (there is a scene, and not in presentation mode), so that
-// what is drawn and what can be clicked agree.
-ui::viewport_icons::Request GltfRenderer::viewportIconRequest(const ImVec2& imageOrigin, const ImVec2& imageSize)
-{
-  const bool shown = hasValidScene() && !m_presentation.isActive();
-  return {.view         = {.view        = glm::mat4(m_cameraManip->getViewMatrix()),
-                           .projection  = glm::mat4(m_cameraManip->getPerspectiveMatrix()),
-                           .imageOrigin = {imageOrigin.x, imageOrigin.y},
-                           .imageSize   = {imageSize.x, imageSize.y}},
-          .scene        = shown ? m_resources.getScene() : nullptr,
-          .selectedNode = framingNodeIndex(),
-          .showAll      = m_resources.settings.showNodeIcons};
-}
-
 // Selects the light or camera whose glyph is under the cursor, and tells whether a glyph took the click: there
 // is no geometry behind a glyph for the ray to hit. Like a click on geometry it honors KHR_node_selectability,
 // and it drops an earlier geometry click that is still on its way, which would otherwise select after this one.
+// Picks among the glyphs the overlay last drew, placed for the camera as it is now.
 bool GltfRenderer::selectIconAt(const ImVec2& imageOrigin, const ImVec2& imageSize, const ImVec2& mousePos)
 {
-  const ui::viewport_icons::Request request = viewportIconRequest(imageOrigin, imageSize);
-  if(request.scene == nullptr)
+  const nvvkgltf::Scene* scene = m_resources.getScene();
+  if(scene == nullptr || !nodeIconsShown() || imageSize.x <= 0.0F || imageSize.y <= 0.0F)
     return false;
-  int node = ui::viewport_icons::pickIcon(request, {mousePos.x, mousePos.y});
-  if(node >= 0 && !request.scene->isNodeSelectable(node))
-    node = request.scene->nearestSelectableAncestor(node);
+
+  // The overlay is drawn in the pixels of the viewport image, which ImGui may show at another size
+  const VkExtent2D  target = m_resources.gBuffers.getSize();
+  const glm::vec2   viewportSize(static_cast<float>(target.width), static_cast<float>(target.height));
+  const glm::vec2   toViewport = viewportSize / glm::vec2(imageSize.x, imageSize.y);
+  const OverlayView view       = OverlayView::make(glm::mat4(m_cameraManip->getViewMatrix()),
+                                                   glm::mat4(m_cameraManip->getPerspectiveMatrix()), viewportSize, m_viewportPixelScale);
+  const glm::vec2   point      = (glm::vec2(mousePos.x - imageOrigin.x, mousePos.y - imageOrigin.y)) * toViewport;
+
+  int node = m_nodeIcons.pick(m_iconsOverlay->list, view, point);
+  if(node >= 0 && !scene->isNodeSelectable(node))
+    node = scene->nearestSelectableAncestor(node);
   if(node < 0)
     return false;
 
@@ -778,8 +773,8 @@ void GltfRenderer::handleSelectionEvent(const SceneSelection::Event& event)
       }
       break;
     }
-    case SceneSelection::EventType::CameraOrLightSelected:
-      // No render node carries a camera or light: drop the previous mesh highlight, so the
+    case SceneSelection::EventType::NonGeometrySelected:
+      // No render node carries a camera, a light or a shape: drop the previous mesh highlight, so the
       // silhouette and Fit Object never act on a stale selection.
       m_resources.selectedRenderNodes.clear();
       break;
@@ -1015,10 +1010,9 @@ void GltfRenderer::renderUI()
     if(!imageRender)
       renderTextureIsolateBar(imageTopLeft, imageSize);
 
-    // The glyphs of the lights and cameras: they have no geometry, so nothing else shows where they are.
-    // The selected one is drawn even when the glyphs are switched off.
-    if(!imageRender)
-      ui::viewport_icons::drawIcons(ImGui::GetWindowDrawList(), viewportIconRequest(imageTopLeft, imageSize));
+    // The glyphs of the lights and cameras are drawn by the overlay, in the pixels of the viewport image: tell it how
+    // many of them one pixel of ImGui is, and the display's scale on top.
+    m_viewportPixelScale = ImGui::GetWindowDpiScale() * (m_resources.gBuffers.getSize().width / std::max(imageSize.x, 1.0F));
 
     // Axis gizmo: anchored to the 3D image's bottom-left, nudged up by one
     // frame-height when the Animation Strip is showing so the two don't overlap.
@@ -1307,6 +1301,8 @@ void GltfRenderer::renderViewMenu()
   m_commands.menuItem("view.vsync");
   m_commands.menuItem("view.axis");
   m_commands.menuItem("view.nodeIcons");
+  m_commands.menuItem("view.selectedBoundingVolume");
+  m_commands.menuItem("view.boundingVolumes");
   m_commands.menuItem("view.statusBar");
   ImGui::Separator();
   m_commands.menuItem("view.grid");
@@ -1436,6 +1432,8 @@ void GltfRenderer::renderToolsMenu(bool validScene)
       m_resources.dirtyFlags.set(DirtyFlags::eDirtyTangents);
   }
   ImGui::SetItemTooltip("Recreate tangents using MikkTSpace (may split vertices at UV seams)");
+  ImGui::Separator();
+  m_commands.menuItem("tools.createBoundingVolumes");
   ImGui::Separator();
   m_commands.menuItem("tools.compactScene");
   ImGui::EndDisabled();
@@ -1702,6 +1700,18 @@ void GltfRenderer::registerCommands()
                   .group   = "View",
                   .run     = toggleFlag(settings.showNodeIcons),
                   .checked = flagIsOn(settings.showNodeIcons)});
+  m_commands.add({.id      = "view.selectedBoundingVolume",
+                  .label   = "Bounding Volume of Selection",
+                  .icon    = ICON_MS_VIEW_IN_AR,
+                  .group   = "View",
+                  .run     = toggleFlag(settings.showSelectedBoundingVolume),
+                  .checked = flagIsOn(settings.showSelectedBoundingVolume)});
+  m_commands.add({.id      = "view.boundingVolumes",
+                  .label   = "All Bounding Volumes",
+                  .icon    = ICON_MS_VIEW_IN_AR,
+                  .group   = "View",
+                  .run     = toggleFlag(settings.showBoundingVolumes),
+                  .checked = flagIsOn(settings.showBoundingVolumes)});
   m_commands.add({.id      = "view.statusBar",
                   .label   = "Status Bar",
                   .icon    = ICON_MS_BOTTOM_NAVIGATION,
@@ -1797,6 +1807,15 @@ void GltfRenderer::registerCommands()
                   .group   = "Tools",
                   .binding = {kCtrl | kShift | ImGuiKey_R},
                   .run     = requestFlag(m_menuRequests.reloadShaders)});
+  m_commands.add({.id    = "tools.createBoundingVolumes",
+                  .label = "Create Bounding Volumes",
+                  .icon  = ICON_MS_VIEW_IN_AR,
+                  .group = "Tools",
+                  .tooltip = "Give every node whose content has none a glTF 2.1 box bounding volume: the node's bounds\n"
+                             "in its own space, which also enclose the volumes of its children.\n"
+                             "Volumes already authored are kept. Undoable, and saved with the scene (as glTF 2.1).",
+                  .run     = requestFlag(m_menuRequests.createBoundingVolumes),
+                  .enabled = validScene});
   m_commands.add({.id      = "tools.compactScene",
                   .label   = "Compact Scene",
                   .icon    = ICON_MS_COMPRESS,
@@ -1872,7 +1891,7 @@ void GltfRenderer::fitCamera(bool wholeScene)
     if(node < 0)
       return;
     // The render-node set is the node's subtree for a node or primitive selection, and empty for a
-    // camera or light (see CameraOrLightSelected), so it never holds a stale mesh.
+    // camera, light or shape (see NonGeometrySelected), so it never holds a stale mesh.
     bbox = getRenderNodesBbox(m_resources.selectedRenderNodes);
     if(bbox.isEmpty())
     {
@@ -2039,13 +2058,40 @@ void GltfRenderer::renderMenu()
   if(req.saveImageFile)
   {
     std::filesystem::path filename = getSaveImage();
-    if(!filename.empty() && saveViewportImage(filename) != VK_SUCCESS)
-      notify("Could not save image: " + nvutils::utf8FromPath(filename), true);
+    if(!filename.empty())
+      m_viewportSavePending = filename;  // saved after the frame about to render, which draws no glyphs
+  }
+
+  if(req.createBoundingVolumes && validScene)
+  {
+    SCOPED_BANNER("Create Bounding Volumes");
+    // A drag still pending would be written after this pass and overwrite what it just gave that node.
+    m_inspector.finishPendingEdits();
+    nvvkgltf::Scene& scene = *m_resources.getScene();
+    // What the model alone does not show: where the scene actually draws a node's geometry (instances, and the
+    // instance set of a placing node), and which nodes a referenced asset owns and the pass must not touch.
+    nvvkgltf::BoundingVolumeSceneInfo info;
+    info.ownBounds                       = [&scene](int nodeIndex) { return scene.nodeOwnDrawnBounds(nodeIndex); };
+    info.skipWrite                       = [&scene](int nodeIndex) { return scene.isNodeReadOnly(nodeIndex); };
+    nvvkgltf::AddedBoundingVolumes added = nvvkgltf::addBoundingVolumesRecorded(scene.getModel(), info);
+    if(added.empty())
+    {
+      LOGI("Create Bounding Volumes: nothing to do, every node with content already has one\n");
+    }
+    else
+    {
+      LOGI("Create Bounding Volumes: %zu volumes, %zu shapes\n", added.volumes.size(), added.shapes.size());
+      m_undoStack.pushExecuted(std::make_unique<CreateBoundingVolumesCommand>(scene, std::move(added)));
+      scene.markShapesDirty();  // the overlay rebuilds its lines on this
+    }
   }
 
   if(req.compactScene && validScene)
   {
     SCOPED_BANNER("Compact Scene");
+    // A drag still pending snapshotted pre-compaction indices; close it before they change (its step
+    // then goes with the history dropped below, which is what clearing the stack means).
+    m_inspector.finishPendingEdits();
     if(m_resources.getScene()->compactModel())
     {
       // Compact renumbers every index-based reference (meshes, materials, textures, lights, ...),
@@ -2634,6 +2680,7 @@ void GltfRenderer::renderStatisticsWindow()
   if(ImGui::Button(ICON_MS_COMPRESS " Compact Scene"))
   {
     SCOPED_BANNER("Compact Scene");
+    m_inspector.finishPendingEdits();  // see the Tools > Compact Scene path
     if(m_resources.getScene()->compactModel())
     {
       // Compact renumbers every index-based reference; queued undo commands would restore stale

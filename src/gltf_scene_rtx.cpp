@@ -25,6 +25,7 @@
 //
 
 #include <cinttypes>
+#include <volk.h>
 #include <numeric>
 
 #include <nvutils/alignment.hpp>

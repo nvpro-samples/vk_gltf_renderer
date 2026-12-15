@@ -1708,6 +1708,32 @@ int SceneEditor::importImageAsTexture(const std::filesystem::path& path, std::st
   return textureIndex;
 }
 
+int SceneEditor::setThumbnail(tinygltf::Image image)
+{
+  tinygltf::Model& model = m_scene.m_model;
+
+  // Same rule as an imported texture: an append at the tail is reconciled in place, anything else rebuilds.
+  const bool cleanTailAppend = !model.images.empty() && !model.textures.empty();
+  const int  previous        = model.asset.thumbnail;
+
+  model.images.push_back(std::move(image));
+  model.asset.thumbnail = static_cast<int>(model.images.size()) - 1;
+
+  (cleanTailAppend ? m_scene.m_dirtyFlags.texturesTailChanged : m_scene.m_dirtyFlags.texturesChanged) = true;
+  return previous;
+}
+
+void SceneEditor::restoreThumbnail(int previous)
+{
+  tinygltf::Model& model = m_scene.m_model;
+  assert(!model.images.empty() && model.asset.thumbnail == static_cast<int>(model.images.size()) - 1);
+  model.images.pop_back();
+  model.asset.thumbnail = previous;
+
+  (!model.images.empty() && !model.textures.empty() ? m_scene.m_dirtyFlags.texturesTailChanged :
+                                                      m_scene.m_dirtyFlags.texturesChanged) = true;
+}
+
 bool SceneEditor::replaceImageFromFile(int imageIndex, const std::filesystem::path& path, std::string* error)
 {
   tinygltf::Model& model = m_scene.m_model;
@@ -1761,12 +1787,15 @@ void SceneEditor::removeImageAt(int imageIndex)
   if(imageIndex < 0 || imageIndex >= static_cast<int>(model.images.size()))
     return;
   assert(countTextureRefsToImage(imageIndex) == 0 && "removeImageAt requires an image no texture references");
+  assert(model.asset.thumbnail != imageIndex && "removeImageAt requires an image that is not the asset thumbnail");
 
   // Remap: drop imageIndex, shift everything above it down by one.
   std::vector<int> imageRemap(model.images.size());
   for(int i = 0; i < static_cast<int>(imageRemap.size()); ++i)
     imageRemap[i] = (i < imageIndex) ? i : (i == imageIndex ? -1 : i - 1);
   remapAllTextureImageSources(model, imageRemap);
+  if(model.asset.thumbnail >= 0 && model.asset.thumbnail < static_cast<int>(imageRemap.size()))
+    model.asset.thumbnail = imageRemap[model.asset.thumbnail];  // glTF 2.1 asset.thumbnail names an image too
 
   model.images.erase(model.images.begin() + imageIndex);
   m_scene.m_dirtyFlags.texturesChanged = true;
@@ -1782,6 +1811,8 @@ void SceneEditor::insertImageAt(int imageIndex, const tinygltf::Image& image)
   for(int i = 0; i < static_cast<int>(imageRemap.size()); ++i)
     imageRemap[i] = (i < imageIndex) ? i : i + 1;
   remapAllTextureImageSources(model, imageRemap);
+  if(model.asset.thumbnail >= 0 && model.asset.thumbnail < static_cast<int>(imageRemap.size()))
+    model.asset.thumbnail = imageRemap[model.asset.thumbnail];
 
   model.images.insert(model.images.begin() + imageIndex, image);
   m_scene.m_dirtyFlags.texturesChanged = true;
@@ -2120,6 +2151,10 @@ int SceneEditor::mergePrimitiveMaterial(int nodeIndex)
       break;
     }
   }
+  // A mesh that a glTF 2.1 shape (convexMesh, mesh) names is not an orphan.
+  for(const tinygltf::Shape& shape : m_scene.m_model.shapes)
+    if(shape.convexMesh.mesh == deletedMeshIdx || shape.mesh.mesh == deletedMeshIdx)
+      orphaned = false;
 
   if(orphaned)
   {
@@ -2132,6 +2167,10 @@ int SceneEditor::mergePrimitiveMaterial(int nodeIndex)
       else if(node.mesh > deletedMeshIdx)
         node.mesh--;
     }
+    for(tinygltf::Shape& shape : m_scene.m_model.shapes)
+      for(tinygltf::MeshShape* meshShape : {&shape.convexMesh, &shape.mesh})
+        if(meshShape->mesh > deletedMeshIdx)
+          meshShape->mesh--;
 
     LOGI("Merge: removed orphan mesh %d, reindexed node.mesh\n", deletedMeshIdx);
   }

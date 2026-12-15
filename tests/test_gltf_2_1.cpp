@@ -36,11 +36,15 @@
 
 #include <gtest/gtest.h>
 
+#include "asset_thumbnail.hpp"
+#include "gltf_bounding_volume_lines.hpp"
+#include "gltf_bounding_volumes.hpp"
 #include "gltf_image_loader.hpp"
 #include "gltf_scene.hpp"
 #include "gltf_scene_animation.hpp"
 #include "gltf_scene_editor.hpp"
 #include "gltf_version.hpp"
+#include "undo_redo.hpp"
 #include "nvutils/file_operations.hpp"
 #include "tinygltf_utils.hpp"
 
@@ -106,7 +110,7 @@ void expectCoreProperties(const tinygltf::Model& model)
   ASSERT_LT(model.asset.thumbnail, static_cast<int>(model.images.size()));
 
   // #36 shapes: one of each type, in order.
-  ASSERT_EQ(model.shapes.size(), 5u);
+  ASSERT_EQ(model.shapes.size(), 8u);
   EXPECT_EQ(model.shapes[0].type, "box");
   EXPECT_EQ(model.shapes[0].box.size, (std::vector<double>{2.0, 2.0, 1.0}));
   EXPECT_EQ(model.shapes[1].type, "sphere");
@@ -116,6 +120,14 @@ void expectCoreProperties(const tinygltf::Model& model)
   EXPECT_EQ(model.shapes[3].type, "cylinder");
   EXPECT_EQ(model.shapes[4].type, "plane");
   EXPECT_DOUBLE_EQ(model.shapes[4].plane.sizeX, 4.0);
+  EXPECT_EQ(model.shapes[5].type, "convexMesh");
+  EXPECT_EQ(model.shapes[5].name, "hull");
+  EXPECT_EQ(model.shapes[5].convexMesh.mesh, 0);
+  EXPECT_EQ(model.shapes[6].type, "mesh");
+  EXPECT_EQ(model.shapes[6].mesh.mesh, 0);
+  EXPECT_EQ(model.shapes[7].type, "plane");
+  EXPECT_LT(model.shapes[7].plane.sizeX, 0.0);  // no size: infinite
+  EXPECT_LT(model.shapes[7].plane.sizeZ, 0.0);
 
   // #37 bounding volumes, on the two-level hierarchy. Scene::load adds no camera
   // node when the file has none.
@@ -1049,6 +1061,882 @@ TEST_F(Gltf21Test, Version_SavePolicy)
 }
 
 //--------------------------------------------------------------------------------------------------
+// Bounding volumes (#37)
+//--------------------------------------------------------------------------------------------------
+
+// Two nodes carrying a mesh whose POSITION spans x -1..1, y 0..2, z 0: the second is a child of the first, moved
+// 10 along X. Only the accessor min/max matter to the bounds, so the model holds no buffer.
+tinygltf::Model makeTwoNodeModel()
+{
+  tinygltf::Model    model;
+  tinygltf::Accessor accessor;
+  accessor.componentType = TINYGLTF_COMPONENT_TYPE_FLOAT;
+  accessor.type          = TINYGLTF_TYPE_VEC3;
+  accessor.count         = 3;
+  accessor.minValues     = {-1.0, 0.0, 0.0};
+  accessor.maxValues     = {1.0, 2.0, 0.0};
+  model.accessors.push_back(accessor);
+  tinygltf::Primitive primitive;
+  primitive.attributes["POSITION"] = 0;
+  tinygltf::Mesh mesh;
+  mesh.primitives.push_back(primitive);
+  model.meshes.push_back(mesh);
+  tinygltf::Node parent, child;
+  parent.mesh       = 0;
+  parent.children   = {1};
+  child.mesh        = 0;
+  child.translation = {10.0, 0.0, 0.0};
+  model.nodes       = {parent, child};
+  tinygltf::Scene scene;
+  scene.nodes = {0};
+  model.scenes.push_back(scene);
+  return model;
+}
+
+// The bounds of a node's mesh in the node's own space -- what addBoundingVolumes() reads by itself.
+nvutils::Bbox nodeMeshBounds(const tinygltf::Model& model, int node)
+{
+  nvutils::Bbox bounds;
+  if(node < 0 || node >= static_cast<int>(model.nodes.size()))
+    return bounds;
+  const int mesh = model.nodes[node].mesh;
+  if(mesh < 0 || mesh >= static_cast<int>(model.meshes.size()))
+    return bounds;
+  for(const tinygltf::Primitive& primitive : model.meshes[mesh].primitives)
+  {
+    glm::vec3 bmin, bmax;
+    if(tinygltf::utils::getPrimitivePositionBounds(model, primitive, bmin, bmax))
+      bounds.insert(nvutils::Bbox(bmin, bmax));
+  }
+  return bounds;
+}
+
+// Stands in for Scene::nodeOwnDrawnBounds without a live scene: node `instanced` draws its mesh once per matrix
+// in `placements` (EXT_mesh_gpu_instancing), every other node draws its own mesh once. `model` and `placements`
+// must outlive the returned value, which holds them by reference.
+nvvkgltf::BoundingVolumeSceneInfo sceneDrawingInstances(const tinygltf::Model& model, int instanced, const std::vector<glm::mat4>& placements)
+{
+  nvvkgltf::BoundingVolumeSceneInfo info;
+  info.ownBounds = [&model, instanced, &placements](int node) {
+    nvutils::Bbox mesh = nodeMeshBounds(model, node);
+    if(node != instanced || mesh.isEmpty())
+      return mesh;
+    nvutils::Bbox placed;
+    for(size_t i = 0; i < placements.size(); ++i)
+      placed.insert(mesh.transform(placements[i]));
+    return placed;
+  };
+  return info;
+}
+
+// A scene whose nodes 0 and 1 are authored and share shape 0, under a parent (node 2) with no volume for the
+// tool to fill in. Written to `file`, which must live as long as the load.
+void writeSharedAuthoredShapeScene(const std::filesystem::path& file)
+{
+  std::ofstream(file) << R"gltf({"asset":{"version":"2.1"},"scene":0,"scenes":[{"nodes":[2]}],
+"nodes":[{"name":"a","mesh":0,"boundingVolume":{"shape":0}},
+         {"name":"b","mesh":0,"translation":[10,0,0],"boundingVolume":{"shape":0}},
+         {"name":"root","children":[0,1]}],
+"shapes":[{"type":"box","box":{"size":[2,2,2]}}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],
+"buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}]})gltf";
+}
+
+// What the tool passes: everything the live scene knows and the model does not.
+nvvkgltf::BoundingVolumeSceneInfo sceneInfoOf(const nvvkgltf::Scene& scene)
+{
+  nvvkgltf::BoundingVolumeSceneInfo info;
+  info.ownBounds = [&scene](int node) { return scene.nodeOwnDrawnBounds(node); };
+  info.skipWrite = [&scene](int node) { return scene.isNodeReadOnly(node); };
+  return info;
+}
+
+// A volume per node with geometry, each enclosing its node's content in the node's own space (the parent's also
+// its child), and boxes of equal size shared.
+TEST_F(Gltf21Test, BoundingVolumes_AddedBoxesEncloseSubtrees)
+{
+  tinygltf::Model model = makeTwoNodeModel();
+  EXPECT_EQ(nvvkgltf::addBoundingVolumes(model), 2);
+  ASSERT_EQ(model.shapes.size(), 2u);
+
+  const tinygltf::BoundingVolume& child = model.nodes[1].boundingVolume;
+  ASSERT_GE(child.shape, 0);
+  EXPECT_EQ(model.shapes[child.shape].type, "box");
+  EXPECT_NEAR(model.shapes[child.shape].box.size[0], 2.0, 1e-6);
+  EXPECT_NEAR(model.shapes[child.shape].box.size[1], 2.0, 1e-6);
+  EXPECT_EQ(child.translation, (std::vector<double>{0.0, 1.0, 0.0}));
+
+  // The parent spans its own mesh (x -1..1) and the child's (x 9..11): size 12, centered at x 5.
+  const tinygltf::BoundingVolume& parent = model.nodes[0].boundingVolume;
+  ASSERT_GE(parent.shape, 0);
+  EXPECT_NEAR(model.shapes[parent.shape].box.size[0], 12.0, 1e-6);
+  EXPECT_EQ(parent.translation, (std::vector<double>{5.0, 1.0, 0.0}));
+
+  // Run again: nothing is added to nodes that carry a volume.
+  EXPECT_EQ(nvvkgltf::addBoundingVolumes(model), 0);
+  EXPECT_EQ(model.shapes.size(), 2u);
+}
+
+// The segments buildBoundingVolumeLines makes a new list draw, as a pair of vertices each: a shape drawn for several
+// volumes is expanded into the segments of every volume, placed and tinted by it.
+static std::vector<OverlayList::Vertex> boundsLines(const tinygltf::Model&         model,
+                                                    int                            sceneIndex,
+                                                    uint32_t                       maxSegments = 1u << 20,
+                                                    const std::unordered_set<int>* onlyNodes   = nullptr,
+                                                    bool*                          truncated   = nullptr,
+                                                    OverlayList*                   listOut     = nullptr)
+{
+  OverlayList  local;
+  OverlayList& list = listOut != nullptr ? *listOut : local;
+  nvvkgltf::buildBoundingVolumeLines(list, model, sceneIndex, maxSegments, onlyNodes, truncated);
+  std::vector<OverlayList::Vertex> vertices;
+  for(uint32_t draw = 0; draw < list.drawCount(); ++draw)
+  {
+    const OverlayList::DrawnSegment segment = list.drawnSegment(draw);
+    vertices.push_back({segment.a, segment.colorA});
+    vertices.push_back({segment.b, segment.colorB});
+  }
+  return vertices;
+}
+
+// The wireframe of a nested pair: 12 edges per box, and a different color at each depth of the hierarchy.
+TEST_F(Gltf21Test, BoundingVolumes_LinesColoredByDepth)
+{
+  tinygltf::Model model = makeTwoNodeModel();
+  nvvkgltf::addBoundingVolumes(model);
+  const std::vector<OverlayList::Vertex> lines = boundsLines(model, 0);
+  ASSERT_EQ(lines.size(), 2u * 12u * 2u);
+  EXPECT_EQ(lines.front().color, nvvkgltf::boundingVolumeDepthColor(0));
+  EXPECT_EQ(lines.back().color, nvvkgltf::boundingVolumeDepthColor(1));
+  EXPECT_NE(nvvkgltf::boundingVolumeDepthColor(0), nvvkgltf::boundingVolumeDepthColor(1));
+}
+
+// The overlay visits each node once: a deep chain is not cut by a depth limit, and a graph where every level shares
+// the next level's children (invalid glTF, but a file can hold it) or one with a cycle stays linear.
+TEST_F(Gltf21Test, BoundingVolumes_LinesStayBoundedOnDeepSharedAndCyclicGraphs)
+{
+  tinygltf::Shape box;
+  box.type     = "box";
+  box.box.size = {1.0, 1.0, 1.0};
+
+  // A chain of 2000 nodes with a volume on the last one.
+  tinygltf::Model chain;
+  chain.shapes.push_back(box);
+  chain.nodes.resize(2000);
+  for(size_t i = 0; i + 1 < chain.nodes.size(); ++i)
+    chain.nodes[i].children = {static_cast<int>(i + 1)};
+  chain.nodes.back().boundingVolume.shape = 0;
+  chain.scenes.push_back({});
+  chain.scenes[0].nodes = {0};
+  EXPECT_EQ(boundsLines(chain, 0).size(), 24u);
+
+  // 60 levels of two nodes, each level's nodes both children of both nodes above: 2^60 paths, 120 nodes.
+  tinygltf::Model diamond;
+  diamond.shapes.push_back(box);
+  diamond.nodes.resize(120);
+  for(size_t i = 0; i + 2 < diamond.nodes.size(); ++i)
+    diamond.nodes[i].children = {static_cast<int>((i / 2) * 2 + 2), static_cast<int>((i / 2) * 2 + 3)};
+  diamond.nodes[118].boundingVolume.shape = 0;
+  diamond.nodes[119].boundingVolume.shape = 0;
+  diamond.scenes.push_back({});
+  diamond.scenes[0].nodes = {0};
+  EXPECT_EQ(boundsLines(diamond, 0).size(), 2u * 24u);
+
+  // A node that is its own child.
+  tinygltf::Model cycle;
+  cycle.shapes.push_back(box);
+  cycle.nodes.resize(1);
+  cycle.nodes[0].children             = {0};
+  cycle.nodes[0].boundingVolume.shape = 0;
+  cycle.scenes.push_back({});
+  cycle.scenes[0].nodes = {0};
+  EXPECT_EQ(boundsLines(cycle, 0).size(), 24u);
+}
+
+// The limit on what the volumes draw is reported, not silent.
+TEST_F(Gltf21Test, BoundingVolumes_LinesReportTruncation)
+{
+  tinygltf::Model model;
+  tinygltf::Shape box;
+  box.type     = "box";
+  box.box.size = {1.0, 1.0, 1.0};
+  model.shapes.push_back(box);
+  model.nodes.resize(5);
+  model.scenes.push_back({});
+  for(size_t i = 0; i < model.nodes.size(); ++i)
+  {
+    model.nodes[i].boundingVolume.shape = 0;
+    model.scenes[0].nodes.push_back(static_cast<int>(i));
+  }
+  bool truncated = false;
+  EXPECT_EQ(boundsLines(model, 0, 3 * 12, nullptr, &truncated).size(), 3u * 24u);  // a box draws 12 segments
+  EXPECT_TRUE(truncated);
+  EXPECT_EQ(boundsLines(model, 0, 5 * 12, nullptr, &truncated).size(), 5u * 24u);
+  EXPECT_FALSE(truncated);
+}
+
+// The volumes of one shape share it: the shape is stored once and drawn once per volume, in one command.
+TEST_F(Gltf21Test, BoundingVolumes_SharedShapeIsStoredOnce)
+{
+  tinygltf::Model model;
+  tinygltf::Shape box;
+  box.type     = "box";
+  box.box.size = {2.0, 2.0, 2.0};
+  model.shapes.push_back(box);
+  model.nodes.resize(3);
+  model.scenes.push_back({});
+  for(size_t i = 0; i < model.nodes.size(); ++i)
+  {
+    model.nodes[i].boundingVolume.shape = 0;
+    model.nodes[i].translation          = {10.0 * double(i), 0.0, 0.0};
+    model.scenes[0].nodes.push_back(static_cast<int>(i));
+  }
+
+  OverlayList                            list;
+  const std::vector<OverlayList::Vertex> lines = boundsLines(model, 0, 1u << 20, nullptr, nullptr, &list);
+  EXPECT_EQ(list.segmentCount(), 12u);  // stored once
+  EXPECT_EQ(list.drawCount(), 3u * 12u);
+  ASSERT_EQ(list.commands().size(), 1u);
+  EXPECT_EQ(list.commands()[0].instanceCount, 3u);
+  ASSERT_EQ(lines.size(), 3u * 24u);
+
+  // Each copy is the box around its own node: the x extent of copy k is 10k +- 1
+  for(size_t copy = 0; copy < 3; ++copy)
+  {
+    float lo = 1e9F, hi = -1e9F;
+    for(size_t i = 0; i < 24; ++i)
+    {
+      lo = std::min(lo, lines[copy * 24 + i].position.x);
+      hi = std::max(hi, lines[copy * 24 + i].position.x);
+    }
+    EXPECT_FLOAT_EQ(lo, 10.0F * float(copy) - 1.0F);
+    EXPECT_FLOAT_EQ(hi, 10.0F * float(copy) + 1.0F);
+  }
+}
+
+// What a volume draws is counted per segment: the capsule draws the most; a plane is not drawn and takes nothing from
+// the budget; the truncation flag is not left over from an earlier call.
+TEST_F(Gltf21Test, BoundingVolumes_LinesBudgetAndUnsupportedShapes)
+{
+  tinygltf::Model model;
+  tinygltf::Shape capsule, plane, box;
+  capsule.type                 = "capsule";
+  capsule.capsule.height       = 2.0;
+  capsule.capsule.radiusBottom = capsule.capsule.radiusTop = 0.5;
+  plane.type                                               = "plane";
+  box.type                                                 = "box";
+  box.box.size                                             = {1.0, 1.0, 1.0};
+  model.shapes                                             = {capsule, plane, box};
+  model.nodes.resize(2);
+  model.nodes[0].boundingVolume.shape = 0;
+  model.scenes.push_back({});
+  model.scenes[0].nodes        = {0};
+  const size_t capsuleSegments = 2 * 32 + 4 + 4 * 16;  // two circles, four side lines, four half circles
+  EXPECT_EQ(boundsLines(model, 0).size(), 2 * capsuleSegments);
+  bool truncated = false;
+  EXPECT_TRUE(boundsLines(model, 0, uint32_t(capsuleSegments) - 1, nullptr, &truncated).empty());  // does not fit
+  EXPECT_TRUE(truncated);
+
+  // A plane root with a box child and room for one box: the box is drawn, the plane is skipped.
+  model.nodes[0].boundingVolume.shape = 1;
+  model.nodes[0].children             = {1};
+  model.nodes[1].boundingVolume.shape = 2;
+  truncated                           = true;  // stale: the call resets it
+  EXPECT_EQ(boundsLines(model, 0, 12, nullptr, &truncated).size(), 24u);
+  EXPECT_FALSE(truncated);
+  truncated = true;
+  EXPECT_TRUE(boundsLines(model, 99, 12, nullptr, &truncated).empty());
+  EXPECT_FALSE(truncated);
+}
+
+// A flat child is widened to a box that is not flat; a parent generated around it encloses that widened box, which
+// the child's scale can magnify.
+TEST_F(Gltf21Test, BoundingVolumes_GeneratedParentEnclosesWidenedFlatChild)
+{
+  tinygltf::Model model = makeTwoNodeModel();  // the child's mesh is flat in z
+  model.nodes[1].scale  = {1.0, 1.0, 1000.0};
+  EXPECT_EQ(nvvkgltf::addBoundingVolumes(model), 2);
+  const tinygltf::BoundingVolume& parent = model.nodes[0].boundingVolume;
+  ASSERT_GE(parent.shape, 0);
+  EXPECT_GE(model.shapes[parent.shape].box.size[2], 0.999e-3);
+}
+
+// Far from the origin the minimum thickness is finer than the float spacing: a flat box steps to the neighbouring
+// floats instead of staying flat, so a parent still encloses a thickness the child's scale can magnify.
+TEST_F(Gltf21Test, BoundingVolumes_FlatBoundsFarFromTheOriginStillWiden)
+{
+  tinygltf::Model model               = makeTwoNodeModel();  // the child's mesh is flat in z
+  model.nodes[0].mesh                 = -1;                  // the parent has only the child's box
+  model.nodes[1].scale                = {1.0, 1.0, 1000.0};
+  const std::vector<glm::mat4> placed = {glm::translate(glm::mat4(1.0F), glm::vec3(0.0F, 0.0F, 100.0F))};
+  EXPECT_EQ(nvvkgltf::addBoundingVolumes(model, sceneDrawingInstances(model, 1, placed)), 2);
+  const tinygltf::BoundingVolume& parent = model.nodes[0].boundingVolume;
+  ASSERT_GE(parent.shape, 0);
+  EXPECT_GE(model.shapes[parent.shape].box.size[2], 0.999e-3);
+}
+
+// A node drawn once per instance (EXT_mesh_gpu_instancing) gets a box around all of its instances, and so do its parents.
+TEST_F(Gltf21Test, BoundingVolumes_GeneratedBoxCoversInstances)
+{
+  tinygltf::Model model = makeTwoNodeModel();
+  model.nodes[0].children.clear();  // one node, its mesh spans x -1..1
+  const std::vector<glm::mat4> instances = {glm::mat4(1.0F), glm::translate(glm::mat4(1.0F), glm::vec3(100.0F, 0.0F, 0.0F))};
+  EXPECT_EQ(nvvkgltf::addBoundingVolumes(model, sceneDrawingInstances(model, 0, instances)), 1);
+  const tinygltf::BoundingVolume& volume = model.nodes[0].boundingVolume;
+  ASSERT_GE(volume.shape, 0);
+  EXPECT_NEAR(model.shapes[volume.shape].box.size[0], 102.0, 1e-5);  // x -1..101
+  EXPECT_NEAR(volume.translation[0], 50.0, 1e-5);
+}
+
+// A generated parent encloses what its children carry: the mesh and an authored volume, which can be larger.
+TEST_F(Gltf21Test, BoundingVolumes_GeneratedParentEnclosesAuthoredChildVolume)
+{
+  tinygltf::Model model = makeTwoNodeModel();
+  tinygltf::Shape big;
+  big.type     = "box";
+  big.box.size = {100.0, 100.0, 100.0};
+  model.shapes.push_back(big);
+  model.nodes[1].boundingVolume.shape = 0;  // the child is 10 along X, its volume spans x -40..60 in the parent
+
+  EXPECT_EQ(nvvkgltf::addBoundingVolumes(model), 1);  // only the parent had none
+  const tinygltf::BoundingVolume& parent = model.nodes[0].boundingVolume;
+  ASSERT_GE(parent.shape, 0);
+  EXPECT_NEAR(model.shapes[parent.shape].box.size[0], 100.0, 1e-5);
+  EXPECT_NEAR(parent.translation[0], 10.0, 1e-5);
+}
+
+// A shape is shared between nodes: editing a node's volume rewrites its shape in place only when the node is its
+// only user, and otherwise gives the node a copy, so the other nodes keep what they had.
+TEST_F(Gltf21Test, BoundingVolumes_EditKeepsSharedShapesForOtherNodes)
+{
+  tinygltf::Model model = makeTwoNodeModel();
+  tinygltf::Shape box;
+  box.type     = "box";
+  box.box.size = {1.0, 2.0, 3.0};
+  model.shapes.push_back(box);
+  model.nodes[0].boundingVolume.shape = 0;
+  model.nodes[1].boundingVolume.shape = 0;  // shared
+
+  nvvkgltf::BoundingVolumeState state = nvvkgltf::getBoundingVolumeState(model, 0);
+  ASSERT_TRUE(state.present);
+  state.shape.type          = "sphere";
+  state.shape.sphere.radius = 4.0;
+  ASSERT_TRUE(nvvkgltf::setBoundingVolumeState(model, 0, state));
+  ASSERT_EQ(model.shapes.size(), 2u);
+  EXPECT_EQ(model.shapes[model.nodes[0].boundingVolume.shape].type, "sphere");
+  EXPECT_EQ(model.nodes[1].boundingVolume.shape, 0);
+  EXPECT_EQ(model.shapes[0].type, "box");  // the other node still has its box
+
+  // Now node 0's shape is its own: a further edit rewrites it in place.
+  state.shape.sphere.radius = 5.0;
+  nvvkgltf::setBoundingVolumeState(model, 0, state);
+  EXPECT_EQ(model.shapes.size(), 2u);
+  EXPECT_DOUBLE_EQ(model.shapes[model.nodes[0].boundingVolume.shape].sphere.radius, 5.0);
+
+  // Removing the volume of node 0 drops its shape (the last one, unused); node 1's is kept.
+  nvvkgltf::setBoundingVolumeState(model, 0, {});
+  EXPECT_LT(model.nodes[0].boundingVolume.shape, 0);
+  EXPECT_EQ(model.shapes.size(), 1u);
+  nvvkgltf::setBoundingVolumeState(model, 1, {});
+  EXPECT_TRUE(model.shapes.empty());  // now the last shape and nobody's: dropped too
+}
+
+// The undo command restores both the volume and its shape, and redo applies them again.
+TEST_F(Gltf21Test, BoundingVolumes_CommandUndoRedo)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  const nvvkgltf::BoundingVolumeState before = nvvkgltf::getBoundingVolumeState(scene.getModel(), 0);
+  ASSERT_TRUE(before.present);
+  nvvkgltf::BoundingVolumeState after = before;
+  after.shape.type                    = "sphere";
+  after.shape.sphere.radius           = 7.0;
+  after.volume.translation            = {1.0, 2.0, 3.0};
+
+  SetBoundingVolumeCommand command(scene, 0, before, after);
+  command.execute();
+  nvvkgltf::BoundingVolumeState now = nvvkgltf::getBoundingVolumeState(scene.getModel(), 0);
+  EXPECT_EQ(now.shape.type, "sphere");
+  EXPECT_EQ(now.volume.translation, (std::vector<double>{1.0, 2.0, 3.0}));
+
+  command.undo();
+  now = nvvkgltf::getBoundingVolumeState(scene.getModel(), 0);
+  EXPECT_EQ(now.shape.type, before.shape.type);
+  EXPECT_EQ(now.volume.translation, before.volume.translation);
+
+  command.execute();  // redo
+  EXPECT_EQ(nvvkgltf::getBoundingVolumeState(scene.getModel(), 0).shape.type, "sphere");
+
+  // A removal is undone too.
+  SetBoundingVolumeCommand removal(scene, 1, nvvkgltf::getBoundingVolumeState(scene.getModel(), 1), {});
+  const std::string        shapeType = nvvkgltf::getBoundingVolumeState(scene.getModel(), 1).shape.type;
+  removal.execute();
+  EXPECT_FALSE(nvvkgltf::getBoundingVolumeState(scene.getModel(), 1).present);
+  removal.undo();
+  EXPECT_EQ(nvvkgltf::getBoundingVolumeState(scene.getModel(), 1).shape.type, shapeType);
+}
+
+// A box fitted to bounds: the center goes into the translation, the extent into the size.
+TEST_F(Gltf21Test, BoundingVolumes_StateFromBounds)
+{
+  const nvvkgltf::BoundingVolumeState state = nvvkgltf::boundingVolumeStateFromBounds(nvutils::Bbox({-1, 0, 2}, {3, 2, 2}));
+  ASSERT_TRUE(state.present);
+  EXPECT_EQ(state.shape.type, "box");
+  EXPECT_NEAR(state.shape.box.size[0], 4.0, 1e-6);
+  EXPECT_GT(state.shape.box.size[2], 0.0);  // a flat box is widened, so the shape has volume
+  EXPECT_EQ(state.volume.translation, (std::vector<double>{1.0, 1.0, 2.0}));
+  EXPECT_FALSE(nvvkgltf::boundingVolumeStateFromBounds(nvutils::Bbox()).present);
+}
+
+// Merging a file that has volumes appends its shapes and moves the nodes' shape indices with them, instead of
+// leaving them pointing into the base scene's shapes.
+TEST_F(Gltf21Test, BoundingVolumes_MergeKeepsShapeReferences)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  const int baseShapes = static_cast<int>(scene.getModel().shapes.size());
+  const int baseNodes  = static_cast<int>(scene.getModel().nodes.size());
+  ASSERT_GT(baseShapes, 1);
+  ASSERT_GE(scene.mergeScene(kFixtures / "core_properties.gltf"), 0);
+
+  const tinygltf::Model& model = scene.getModel();
+  ASSERT_EQ(static_cast<int>(model.shapes.size()), 2 * baseShapes);
+  EXPECT_EQ(model.nodes[baseNodes + 0].boundingVolume.shape, baseShapes + 0);
+  EXPECT_EQ(model.nodes[baseNodes + 1].boundingVolume.shape, baseShapes + 1);
+  EXPECT_EQ(model.shapes[baseShapes].type, model.shapes[0].type);
+}
+
+// Tools > Create Bounding Volumes writes the volumes into the live model, and what it wrote is saved: the file
+// is a glTF 2.1 file. Undoing it leaves the model exactly as it was, and redoing it writes the same thing again.
+TEST_F(Gltf21Test, BoundingVolumes_ToolWritesIntoTheModelAndUndoes)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "component_types/feature_id_uint32.gltf"));
+  ASSERT_TRUE(scene.getModel().shapes.empty());
+
+  nvvkgltf::AddedBoundingVolumes added = nvvkgltf::addBoundingVolumesRecorded(scene.getModel());
+  ASSERT_FALSE(added.empty());
+  EXPECT_EQ(added.shapeCount, 0u);
+  EXPECT_EQ(added.shapes.size(), scene.getModel().shapes.size());
+
+  bool onAMesh = false;
+  for(size_t i = 0; i < scene.getModel().nodes.size(); ++i)
+    onAMesh = onAMesh || (scene.getModel().nodes[i].mesh >= 0 && scene.getModel().nodes[i].boundingVolume.shape >= 0);
+  EXPECT_TRUE(onAMesh);
+
+  // Saved, the volumes are in the file and make it a 2.1 file.
+  const std::filesystem::path saved = m_tempDir / "with_volumes.gltf";
+  ASSERT_TRUE(scene.save(saved));
+  const tinygltf::Model written = readRaw(saved);
+  EXPECT_EQ(written.asset.version, "2.1");
+  EXPECT_FALSE(written.shapes.empty());
+
+  // Undo puts the model back; redo writes the same volumes and shapes again.
+  const tinygltf::Model afterTool = scene.getModel();
+  UndoStack             undoStack;
+  undoStack.pushExecuted(std::make_unique<CreateBoundingVolumesCommand>(scene, added));
+  ASSERT_TRUE(undoStack.undo());
+  EXPECT_TRUE(scene.getModel().shapes.empty());
+  for(size_t i = 0; i < scene.getModel().nodes.size(); ++i)
+    EXPECT_EQ(scene.getModel().nodes[i].boundingVolume.shape, -1);
+  ASSERT_TRUE(undoStack.redo());
+  EXPECT_EQ(scene.getModel().shapes, afterTool.shapes);
+  for(size_t i = 0; i < scene.getModel().nodes.size(); ++i)
+    EXPECT_EQ(scene.getModel().nodes[i].boundingVolume, afterTool.nodes[i].boundingVolume);
+}
+
+// A live scene draws more than its model shows. A static referenced file becomes an instance set, whose meshes
+// are not nodes at all, and a file copied as nodes marks them read-only. The tool boxes the editable placing
+// nodes around that content and writes nothing into the nodes a referenced asset owns.
+TEST_F(Gltf21Test, BoundingVolumes_ToolCoversReferencedAssetsAndSkipsReadOnlyNodes)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "external/root.gltf"));
+  ASSERT_TRUE(scene.getModel().shapes.empty());
+  const tinygltf::Model before = scene.getModel();
+
+  ASSERT_FALSE(nvvkgltf::addBoundingVolumesRecorded(scene.getModel(), sceneInfoOf(scene)).empty());
+  const tinygltf::Model& model = scene.getModel();
+
+  // Nodes 0..2 place a static file: it is drawn from their instance sets, so the model shows no geometry there.
+  for(int placing = 0; placing < 3; ++placing)
+  {
+    ASSERT_NE(scene.getInstanceSet(placing), nullptr) << "node " << placing;
+    const tinygltf::BoundingVolume& volume = model.nodes[placing].boundingVolume;
+    ASSERT_GE(volume.shape, 0) << "placing node " << placing;
+    ASSERT_EQ(model.shapes[volume.shape].type, "box");
+    EXPECT_GT(model.shapes[volume.shape].box.size[0], 1e-3) << "placing node " << placing;  // not an empty box widened
+  }
+  // Node 3 places a file copied as read-only nodes: it is editable and gets a box around them.
+  EXPECT_GE(model.nodes[3].boundingVolume.shape, 0);
+  for(size_t i = 0; i < model.nodes.size(); ++i)
+    if(scene.isNodeReadOnly(static_cast<int>(i)))
+      EXPECT_EQ(model.nodes[i].boundingVolume.shape, -1) << "read-only node " << i;
+
+  // Without what the scene knows, the same model looks empty at the instance-set nodes: the gap this closes.
+  tinygltf::Model bare = before;
+  nvvkgltf::addBoundingVolumes(bare);
+  for(int placing = 0; placing < 3; ++placing)
+    EXPECT_EQ(bare.nodes[placing].boundingVolume.shape, -1) << "placing node " << placing;
+}
+
+// The scene being drawn is only one of the model's, and render nodes exist for that one alone. A node another
+// scene reaches has no instance matrices in the registry, so they must come from the extension itself: the pass
+// writes volumes for every scene, and a box that missed them would be saved.
+TEST_F(Gltf21Test, BoundingVolumes_ToolCoversInstancesOfAnInactiveScene)
+{
+  // Two scenes, one mesh spanning x 0..1. Scene 0 draws node 0; scene 1, which is not the one drawn, has node 1
+  // with two instances of the same mesh, at x 0 and x 100.
+  const std::filesystem::path file = m_tempDir / "two_scenes_instanced.gltf";
+  std::ofstream(file) << R"gltf({"asset":{"version":"2.0"},"extensionsUsed":["EXT_mesh_gpu_instancing"],"scene":0,
+"scenes":[{"nodes":[0]},{"nodes":[1]}],
+"nodes":[{"name":"drawn","mesh":0},
+         {"name":"otherScene","mesh":0,"extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"TRANSLATION":1}}}}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+             {"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}],
+"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24}],
+"buffers":[{"byteLength":60,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAADIQgAAAAAAAAAA"}]})gltf";
+
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(file));
+  ASSERT_EQ(scene.getModel().scenes.size(), 2u);
+  ASSERT_TRUE(scene.getRenderNodeLocalMatrices(1).empty());  // node 1 is not in the scene being drawn
+
+  nvutils::Bbox own = scene.nodeOwnDrawnBounds(1);
+  ASSERT_FALSE(own.isEmpty());
+  EXPECT_NEAR(own.max().x - own.min().x, 101.0F, 1e-3F);  // x 0..1 at both instances: 0..101, not the bare mesh
+
+  ASSERT_FALSE(nvvkgltf::addBoundingVolumesRecorded(scene.getModel(), sceneInfoOf(scene)).empty());
+  const tinygltf::BoundingVolume& volume = scene.getModel().nodes[1].boundingVolume;
+  ASSERT_GE(volume.shape, 0);
+  EXPECT_NEAR(scene.getModel().shapes[volume.shape].box.size[0], 101.0, 1e-3);
+}
+
+// Editing a node whose shape is shared appends a copy and points the node at it. Undoing that must put the node
+// back on the shape it had and drop the copy, leaving the shapes array as it was -- otherwise the copy sits above
+// the ones the tool appended, and undoing the tool pulls it out from under the node.
+TEST_F(Gltf21Test, BoundingVolumes_ToolUndoKeepsAnEditedAuthoredShape)
+{
+  const std::filesystem::path file = m_tempDir / "shared_authored_shape.gltf";
+  writeSharedAuthoredShapeScene(file);
+
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(file));
+  tinygltf::Model&                    model    = scene.getModel();
+  const nvvkgltf::BoundingVolumeState authored = nvvkgltf::getBoundingVolumeState(model, 0);
+  ASSERT_TRUE(authored.present);
+  const int sharedShape = model.nodes[0].boundingVolume.shape;
+  ASSERT_EQ(model.nodes[1].boundingVolume.shape, sharedShape);
+
+  UndoStack                            undoStack;
+  const nvvkgltf::AddedBoundingVolumes added = nvvkgltf::addBoundingVolumesRecorded(model, sceneInfoOf(scene));
+  ASSERT_FALSE(added.empty());
+  undoStack.pushExecuted(std::make_unique<CreateBoundingVolumesCommand>(scene, added));
+
+  const std::vector<tinygltf::Shape> afterTool = model.shapes;
+
+  nvvkgltf::BoundingVolumeState edited = authored;
+  edited.shape.type                    = "sphere";
+  edited.shape.sphere.radius           = 3.0;
+  undoStack.executeCommand(std::make_unique<SetBoundingVolumeCommand>(scene, 0, authored, edited));
+  ASSERT_GT(model.nodes[0].boundingVolume.shape, sharedShape);  // the copy, above the tool's shapes
+
+  ASSERT_TRUE(undoStack.undo());  // the edit: node 0 goes back on the shared shape and the copy is dropped
+  EXPECT_EQ(model.nodes[0].boundingVolume.shape, sharedShape);
+  EXPECT_EQ(model.shapes, afterTool);
+
+  ASSERT_TRUE(undoStack.undo());  // the tool
+
+  const nvvkgltf::BoundingVolumeState now = nvvkgltf::getBoundingVolumeState(model, 0);
+  EXPECT_TRUE(now.present) << "node 0 points at shape " << model.nodes[0].boundingVolume.shape << " of " << model.shapes.size();
+  EXPECT_EQ(now.shape.type, authored.shape.type);
+  for(size_t i = 0; i < added.volumes.size(); ++i)
+    EXPECT_EQ(model.nodes[added.volumes[i].first].boundingVolume.shape, -1) << "node " << added.volumes[i].first;
+
+  // Redo puts the tool's volumes back, each on a shape that exists.
+  ASSERT_TRUE(undoStack.redo());
+  for(size_t i = 0; i < added.volumes.size(); ++i)
+  {
+    const int shape = model.nodes[added.volumes[i].first].boundingVolume.shape;
+    EXPECT_GE(shape, 0) << "node " << added.volumes[i].first;
+    EXPECT_LT(shape, static_cast<int>(model.shapes.size())) << "node " << added.volumes[i].first;
+  }
+  EXPECT_TRUE(nvvkgltf::getBoundingVolumeState(model, 0).present);
+}
+
+// Three commands that each touch the shapes array, undone and redone in full: the tool, an edit of a shape it
+// generated (EditShapeCommand holds an index), and an edit of a shared authored volume (which appends a copy).
+// Redo must land every edit on the shape its node actually uses, which holds only while undo restores indices.
+TEST_F(Gltf21Test, BoundingVolumes_ToolSurvivesUndoAndRedoOfLaterShapeEdits)
+{
+  const std::filesystem::path file = m_tempDir / "shared_authored_shape_edits.gltf";
+  writeSharedAuthoredShapeScene(file);
+
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(file));
+  tinygltf::Model&                    model    = scene.getModel();
+  const nvvkgltf::BoundingVolumeState authored = nvvkgltf::getBoundingVolumeState(model, 0);
+  ASSERT_TRUE(authored.present);
+
+  UndoStack                            undoStack;
+  const nvvkgltf::AddedBoundingVolumes added = nvvkgltf::addBoundingVolumesRecorded(model, sceneInfoOf(scene));
+  ASSERT_EQ(added.volumes.size(), 1u);  // the parent
+  undoStack.pushExecuted(std::make_unique<CreateBoundingVolumesCommand>(scene, added));
+  const int generatedNode  = added.volumes[0].first;
+  const int generatedShape = model.nodes[generatedNode].boundingVolume.shape;
+  ASSERT_GE(generatedShape, 0);
+
+  // 2. Edit the generated shape, as the Shapes tab does: in place, for every volume that uses it.
+  tinygltf::Shape widened = model.shapes[generatedShape];
+  ASSERT_EQ(widened.type, "box");
+  widened.box.size = {42.0, 42.0, 42.0};
+  undoStack.executeCommand(std::make_unique<EditShapeCommand>(scene, generatedShape, model.shapes[generatedShape], widened));
+
+  // 3. Edit node 0's volume, whose shape node 1 shares: a copy is appended above the generated one.
+  nvvkgltf::BoundingVolumeState edited = authored;
+  edited.shape.type                    = "sphere";
+  edited.shape.sphere.radius           = 3.0;
+  undoStack.executeCommand(std::make_unique<SetBoundingVolumeCommand>(scene, 0, authored, edited));
+
+  for(int i = 0; i < 3; ++i)
+    ASSERT_TRUE(undoStack.undo()) << "undo " << i;
+  for(int i = 0; i < 3; ++i)
+    ASSERT_TRUE(undoStack.redo()) << "redo " << i;
+
+  // The generated volume carries the widened shape, not an untouched copy of what the pass wrote.
+  const nvvkgltf::BoundingVolumeState generated = nvvkgltf::getBoundingVolumeState(model, generatedNode);
+  ASSERT_TRUE(generated.present);
+  EXPECT_EQ(generated.shape.box.size, widened.box.size);
+  // And node 0 has its edit, while node 1 keeps the shape they shared.
+  EXPECT_EQ(nvvkgltf::getBoundingVolumeState(model, 0).shape.type, "sphere");
+  EXPECT_EQ(nvvkgltf::getBoundingVolumeState(model, 1).shape.type, authored.shape.type);
+}
+
+// The pass leaves an authored volume alone: the tool only fills in what has none, so running it twice writes
+// nothing the second time.
+TEST_F(Gltf21Test, BoundingVolumes_ToolKeepsAuthoredVolumes)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  const tinygltf::Model before   = scene.getModel();
+  const size_t          authored = before.shapes.size();
+  ASSERT_GT(authored, 0u);
+
+  const nvvkgltf::AddedBoundingVolumes first = nvvkgltf::addBoundingVolumesRecorded(scene.getModel());
+  EXPECT_EQ(first.shapeCount, authored);
+  for(size_t i = 0; i < before.nodes.size(); ++i)
+    if(before.nodes[i].boundingVolume.shape >= 0)
+      EXPECT_EQ(scene.getModel().nodes[i].boundingVolume, before.nodes[i].boundingVolume);
+
+  const nvvkgltf::AddedBoundingVolumes second = nvvkgltf::addBoundingVolumesRecorded(scene.getModel());
+  EXPECT_TRUE(second.empty());
+  EXPECT_TRUE(second.shapes.empty());
+}
+
+//--------------------------------------------------------------------------------------------------
+// Shapes (the top-level `shapes` array)
+//--------------------------------------------------------------------------------------------------
+
+// The mesh shapes name a mesh: a merge moves the meshes of the imported file, so it moves the shapes' mesh index too.
+TEST_F(Gltf21Test, Shapes_MergeRebasesMeshShapes)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  const int baseShapes = static_cast<int>(scene.getModel().shapes.size());
+  const int baseMeshes = static_cast<int>(scene.getModel().meshes.size());
+  ASSERT_GE(scene.mergeScene(kFixtures / "core_properties.gltf"), 0);
+
+  const tinygltf::Model& model = scene.getModel();
+  ASSERT_EQ(static_cast<int>(model.shapes.size()), 2 * baseShapes);
+  EXPECT_EQ(model.shapes[5].convexMesh.mesh, 0);  // the first file's are as they were
+  EXPECT_EQ(model.shapes[baseShapes + 5].convexMesh.mesh, baseMeshes);
+  EXPECT_EQ(model.shapes[baseShapes + 6].mesh.mesh, baseMeshes);
+  EXPECT_EQ(model.shapes[baseShapes + 7], model.shapes[7]);  // a shape without a mesh is copied as it is
+
+  // The merged scene saved, read back and loaded again keeps the rebased indices, in both containers.
+  for(const char* name : {"merged.gltf", "merged.glb"})
+  {
+    SCOPED_TRACE(name);
+    ASSERT_TRUE(scene.save(m_tempDir / name));
+    const tinygltf::Model saved = readRaw(m_tempDir / name);
+    ASSERT_EQ(saved.shapes.size(), model.shapes.size());
+    EXPECT_EQ(saved.shapes[baseShapes + 6].mesh.mesh, baseMeshes);
+
+    nvvkgltf::Scene reloaded;
+    ASSERT_TRUE(reloaded.load(m_tempDir / name));
+    ASSERT_EQ(reloaded.getModel().shapes.size(), model.shapes.size());
+    EXPECT_EQ(reloaded.getModel().shapes[baseShapes + 6].mesh.mesh, baseMeshes);
+  }
+}
+
+// Compact Scene keeps the mesh a glTF 2.1 shape names, though no node draws it, and the shape's index follows
+// the renumbering. Nothing else reaches that mesh, so without this it is collected as an orphan and the shape
+// is left pointing at another mesh or past the end of the array.
+TEST_F(Gltf21Test, Shapes_CompactKeepsTheMeshAShapeNames)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  tinygltf::Model& model = scene.getModel();
+  ASSERT_FALSE(model.meshes.empty());
+
+  // Two meshes nothing draws, both copies of mesh 0 so they share its accessors: an orphan that compaction
+  // must drop, then the one a shape names. The orphan sits first, so keeping the shape's mesh is not enough --
+  // the index has to move down with it, which is the remap half of the fix.
+  const size_t meshesBefore = model.meshes.size();
+  model.meshes.push_back(model.meshes[0]);
+  model.meshes.back().name = "nothing_uses_me";
+  model.meshes.push_back(model.meshes[0]);
+  model.meshes.back().name  = "only_a_shape_uses_me";
+  const size_t primitives   = model.meshes.back().primitives.size();
+  const int    shapeMeshIdx = static_cast<int>(model.meshes.size()) - 1;
+
+  tinygltf::Shape shape;
+  shape.type            = "convexMesh";
+  shape.convexMesh.mesh = shapeMeshIdx;
+  model.shapes.push_back(shape);
+  const size_t shapeIdx = model.shapes.size() - 1;
+
+  ASSERT_TRUE(scene.compactModel());
+  scene.setCurrentScene(scene.getCurrentScene());  // rebuild render nodes, as the app does after compaction
+
+  const tinygltf::Model& after = scene.getModel();
+  EXPECT_EQ(after.meshes.size(), meshesBefore + 1);  // the orphan went, the shape's mesh stayed
+  ASSERT_EQ(after.shapes.size(), shapeIdx + 1);
+  const int mesh = after.shapes[shapeIdx].convexMesh.mesh;
+  ASSERT_GE(mesh, 0);
+  ASSERT_LT(mesh, static_cast<int>(after.meshes.size()));
+  EXPECT_LT(mesh, shapeMeshIdx) << "the orphan before it was dropped, so the index has to have moved";
+  EXPECT_EQ(after.meshes[static_cast<size_t>(mesh)].name, "only_a_shape_uses_me");
+  EXPECT_EQ(after.meshes[static_cast<size_t>(mesh)].primitives.size(), primitives);
+}
+
+// A node's bounding volume holds no shape of its own: `node.boundingVolume.shape` is a zero-based index into the
+// document's top-level `shapes` array. Adding a volume appends the entry it names; removing it takes that entry away.
+TEST_F(Gltf21Test, Shapes_BoundingVolumeNamesATopLevelShape)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  tinygltf::Model& model = scene.getModel();
+
+  model.nodes.emplace_back();  // a node with no volume yet
+  const int    node   = static_cast<int>(model.nodes.size()) - 1;
+  const size_t shapes = model.shapes.size();
+  ASSERT_LT(model.nodes[node].boundingVolume.shape, 0);
+
+  nvvkgltf::BoundingVolumeState state;
+  state.present        = true;
+  state.shape.type     = "box";
+  state.shape.box.size = {2.0, 3.0, 4.0};
+  ASSERT_TRUE(nvvkgltf::setBoundingVolumeState(model, node, state));
+  ASSERT_EQ(model.shapes.size(), shapes + 1);
+  EXPECT_EQ(model.nodes[node].boundingVolume.shape, static_cast<int>(shapes));  // shapes[shapes] is the new one
+  EXPECT_EQ(model.shapes[shapes], state.shape);
+
+  ASSERT_TRUE(nvvkgltf::setBoundingVolumeState(model, node, {}));
+  EXPECT_EQ(model.shapes.size(), shapes);
+  EXPECT_LT(model.nodes[node].boundingVolume.shape, 0);
+}
+
+// Editing a shape of the `shapes` array is undoable, and changes it for every node that shares it.
+TEST_F(Gltf21Test, Shapes_CommandUndoRedo)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  ASSERT_FALSE(scene.getModel().shapes.empty());
+
+  const tinygltf::Shape before = scene.getModel().shapes[0];
+  tinygltf::Shape       after  = before;
+  after.type                   = "sphere";
+  after.sphere.radius          = 3.5;
+
+  EditShapeCommand command(scene, 0, before, after);
+  command.execute();
+  EXPECT_EQ(scene.getModel().shapes[0].type, "sphere");
+  EXPECT_DOUBLE_EQ(scene.getModel().shapes[0].sphere.radius, 3.5);
+
+  command.undo();
+  EXPECT_EQ(scene.getModel().shapes[0], before);
+
+  command.execute();  // redo
+  EXPECT_EQ(scene.getModel().shapes[0], after);
+
+  // A bad index changes nothing instead of writing past the array.
+  EditShapeCommand outOfRange(scene, int(scene.getModel().shapes.size()), before, after);
+  const size_t     count = scene.getModel().shapes.size();
+  outOfRange.execute();
+  EXPECT_EQ(scene.getModel().shapes.size(), count);
+}
+
+// Saved shapes are the shapes loaded, whatever the type: parameters, names and the absence of a size survive a save,
+// a reload through the scene loader and a second save, in both containers.
+TEST_F(Gltf21Test, Shapes_EveryTypeRoundTripsUnchanged)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  const std::vector<tinygltf::Shape> loaded = scene.getModel().shapes;
+  ASSERT_FALSE(loaded.empty());
+
+  for(const char* name : {"shapes.gltf", "shapes.glb"})
+  {
+    SCOPED_TRACE(name);
+    ASSERT_TRUE(scene.save(m_tempDir / name));
+    const tinygltf::Model saved = readRaw(m_tempDir / name);
+    ASSERT_EQ(saved.shapes.size(), loaded.size());
+    for(size_t i = 0; i < saved.shapes.size(); ++i)
+      EXPECT_EQ(saved.shapes[i], loaded[i]) << "shape " << i << " (" << saved.shapes[i].type << ")";
+
+    // What we wrote loads back as the shapes we started from, and saving that again writes them unchanged.
+    nvvkgltf::Scene reloaded;
+    ASSERT_TRUE(reloaded.load(m_tempDir / name));
+    ASSERT_EQ(reloaded.getModel().shapes.size(), loaded.size());
+    for(size_t i = 0; i < loaded.size(); ++i)
+      EXPECT_EQ(reloaded.getModel().shapes[i], loaded[i]) << "reloaded shape " << i << " (" << loaded[i].type << ")";
+
+    const std::string again = std::string("again_") + name;
+    ASSERT_TRUE(reloaded.save(m_tempDir / again));
+    const tinygltf::Model twice = readRaw(m_tempDir / again);
+    ASSERT_EQ(twice.shapes.size(), loaded.size());
+    for(size_t i = 0; i < twice.shapes.size(); ++i)
+      EXPECT_EQ(twice.shapes[i], loaded[i]) << "shape " << i << " after two saves (" << loaded[i].type << ")";
+  }
+}
+
+// A save copies the images it cannot find next to the file and leaves the scene pointing where it put them: a
+// second save finds them even when the files of the first folder are gone.
+TEST_F(Gltf21Test, Save_KeepsImagesResolvableForTheNextSave)
+{
+  const std::filesystem::path src = m_tempDir / "src";
+  const std::filesystem::path dst = m_tempDir / "dst";
+  std::filesystem::create_directories(src);
+  std::filesystem::create_directories(dst);
+  const float positions[9] = {0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F};
+  std::ofstream(src / "geometry.bin", std::ios::binary).write(reinterpret_cast<const char*>(positions), sizeof(positions));
+  std::ofstream(src / "tex.png", std::ios::binary) << "not a real image";
+  std::ofstream(src / "scene.gltf") << R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+    "nodes":[{"mesh":0}],
+    "buffers":[{"uri":"geometry.bin","byteLength":36}],
+    "bufferViews":[{"buffer":0,"byteLength":36}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+    "images":[{"uri":"tex.png"}],"textures":[{"source":0}],
+    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}]})";
+
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(src / "scene.gltf"));
+  ASSERT_TRUE(scene.save(dst / "first.gltf"));
+  ASSERT_TRUE(std::filesystem::exists(dst / "images" / "tex.png"));
+
+  std::filesystem::remove(src / "tex.png");  // the image of the first folder is gone
+  ASSERT_TRUE(scene.save(dst / "second.gltf"));
+  const tinygltf::Model second = readRaw(dst / "second.gltf");
+  ASSERT_EQ(second.images.size(), 1u);
+  EXPECT_EQ(second.images[0].uri, "images/tex.png");
+}
+
+//--------------------------------------------------------------------------------------------------
 // Component types (#29, #30): never crash, never read garbage
 //--------------------------------------------------------------------------------------------------
 
@@ -1380,6 +2268,178 @@ TEST_F(Gltf21Test, EmbeddedAlias_UnreadableTargetFailsTheChild)
   nvvkgltf::Scene scene;
   ASSERT_TRUE(scene.load(m_tempDir / "owner.gltf"));
   EXPECT_TRUE(scene.getModel().images.empty()) << "the child loaded although its alias target is unreadable";
+}
+
+//--------------------------------------------------------------------------------------------------
+// asset.thumbnail (#38): capture, undo, save, reload
+//--------------------------------------------------------------------------------------------------
+
+// The encoded bytes of image `index`: in a buffer view (GLB) or kept by the loader (a data: URI).
+std::vector<unsigned char> imageBytes(const tinygltf::Model& model, int index)
+{
+  const tinygltf::Image& image = model.images[index];
+  if(image.bufferView < 0)
+    return image.image;
+  const tinygltf::BufferView& view = model.bufferViews[image.bufferView];
+  const auto&                 data = model.buffers[view.buffer].data;
+  return {data.begin() + view.byteOffset, data.begin() + view.byteOffset + view.byteLength};
+}
+
+// A 64x32 gradient with alpha 0 everywhere, like a viewport whose rays all missed.
+std::vector<uint8_t> gradient64x32()
+{
+  std::vector<uint8_t> rgba(64 * 32 * 4, 0);
+  for(int y = 0; y < 32; y++)
+    for(int x = 0; x < 64; x++)
+    {
+      uint8_t* p = &rgba[(y * 64 + x) * 4];
+      p[0]       = uint8_t(x * 4);
+      p[1]       = uint8_t(y * 8);
+      p[2]       = 128;
+    }
+  return rgba;
+}
+
+// Scaled to the longer side, never enlarged, opaque, and decodable by the renderer's own image loader.
+TEST(Thumbnail, Encode_ScalesAndDecodes)
+{
+  const std::vector<uint8_t> rgba = gradient64x32();
+  struct Case
+  {
+    nvvkgltf::ThumbnailFormat format;
+    uint32_t                  maxSide;
+    VkExtent2D                expected;
+    const char*               mime;
+  };
+  for(const Case& c : {Case{nvvkgltf::ThumbnailFormat::ePng, 16, {16, 8}, "image/png"},
+                       Case{nvvkgltf::ThumbnailFormat::eWebp, 16, {16, 8}, "image/webp"},
+                       Case{nvvkgltf::ThumbnailFormat::ePng, 512, {64, 32}, "image/png"}})  // not enlarged
+  {
+    nvvkgltf::EncodedImage encoded;
+    ASSERT_TRUE(nvvkgltf::encodeThumbnail(rgba.data(), 64, 32, c.maxSide, c.format, encoded));
+    EXPECT_EQ(encoded.mimeType, c.mime);
+
+    nvvkgltf::LoadedImageData decoded;
+    ASSERT_TRUE(nvvkgltf::loadFromMemory(decoded, encoded.bytes.data(), encoded.bytes.size(), true));
+    EXPECT_EQ(decoded.size.width, c.expected.width);
+    EXPECT_EQ(decoded.size.height, c.expected.height);
+    ASSERT_FALSE(decoded.mipData.empty());
+    EXPECT_EQ(static_cast<uint8_t>(decoded.mipData[0][3]), 255) << "the alpha of a viewport must not make the preview see-through";
+  }
+
+  nvvkgltf::EncodedImage none;
+  EXPECT_FALSE(nvvkgltf::encodeThumbnail(nullptr, 64, 32, 16, nvvkgltf::ThumbnailFormat::ePng, none));
+  EXPECT_TRUE(none.bytes.empty());
+}
+
+// Compact Scene keeps the image asset.thumbnail names, though no texture uses it, and the index follows the
+// renumbering: a capture appends an image nothing else references, so without this it is dropped as an orphan.
+TEST_F(Gltf21Test, Thumbnail_CompactKeepsTheCapturedImage)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  tinygltf::Model& model = scene.getModel();
+
+  // An orphan image first, then the capture: the thumbnail's index has to move down past what compaction drops.
+  model.images.emplace_back().name = "nothing_uses_me";
+  const std::vector<uint8_t> rgba  = gradient64x32();
+  nvvkgltf::EncodedImage     encoded;
+  ASSERT_TRUE(nvvkgltf::encodeThumbnail(rgba.data(), 64, 32, 32, nvvkgltf::ThumbnailFormat::ePng, encoded));
+  tinygltf::Image image;
+  image.name     = "captured";
+  image.mimeType = encoded.mimeType;
+  image.image    = encoded.bytes;
+  image.as_is    = true;
+  scene.editor().setThumbnail(std::move(image));
+  const int before = model.asset.thumbnail;
+
+  ASSERT_TRUE(scene.compactModel());
+
+  const tinygltf::Model& after = scene.getModel();
+  ASSERT_GE(after.asset.thumbnail, 0);
+  ASSERT_LT(after.asset.thumbnail, static_cast<int>(after.images.size()));
+  EXPECT_EQ(after.images[after.asset.thumbnail].name, "captured");
+  EXPECT_LT(after.asset.thumbnail, before) << "the orphan before it was dropped, so the index has to have moved";
+}
+
+// Deleting an image renumbers asset.thumbnail with the rest, and undo puts it back: after a capture the old
+// thumbnail (image `original`) is unused, and removing it moves the captured image down one.
+TEST_F(Gltf21Test, Thumbnail_FollowsImageRemoval)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  tinygltf::Model& model = scene.getModel();
+  const int        old   = model.asset.thumbnail;
+  ASSERT_GE(old, 0);
+  ASSERT_EQ(scene.editor().countTextureRefsToImage(old), 0);
+
+  tinygltf::Image image;
+  image.name = "captured";
+  scene.editor().setThumbnail(std::move(image));
+  const int captured = model.asset.thumbnail;
+  ASSERT_GT(captured, old);
+
+  const tinygltf::Image removed = model.images[old];
+  scene.editor().removeImageAt(old);
+  EXPECT_EQ(model.asset.thumbnail, captured - 1);
+  EXPECT_EQ(model.images[model.asset.thumbnail].name, "captured");
+
+  scene.editor().insertImageAt(old, removed);
+  EXPECT_EQ(model.asset.thumbnail, captured);
+  EXPECT_EQ(model.images[model.asset.thumbnail].name, "captured");
+}
+
+// A captured thumbnail replaces the one in the file, undo brings it back, and a save writes a valid
+// asset.thumbnail in both containers.
+TEST_F(Gltf21Test, Thumbnail_CaptureUndoSave)
+{
+  const std::vector<uint8_t> rgba = gradient64x32();
+  for(const auto format : {nvvkgltf::ThumbnailFormat::ePng, nvvkgltf::ThumbnailFormat::eWebp})
+    for(const char* name : {"captured.gltf", "captured.glb"})
+    {
+      SCOPED_TRACE(name);
+      nvvkgltf::Scene scene;
+      ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+      tinygltf::Model& model      = scene.getModel();
+      const size_t     imageCount = model.images.size();
+      const int        original   = model.asset.thumbnail;
+      ASSERT_GE(original, 0);
+
+      nvvkgltf::EncodedImage encoded;
+      ASSERT_TRUE(nvvkgltf::encodeThumbnail(rgba.data(), 64, 32, 32, format, encoded));
+      tinygltf::Image image;
+      image.name                   = "thumbnail";
+      image.mimeType               = encoded.mimeType;
+      image.image                  = encoded.bytes;
+      image.as_is                  = true;
+      const int           previous = scene.editor().setThumbnail(std::move(image));
+      SetThumbnailCommand command(scene, previous);
+      EXPECT_EQ(previous, original);
+      EXPECT_EQ(model.images.size(), imageCount + 1);
+      EXPECT_EQ(model.asset.thumbnail, static_cast<int>(imageCount));
+
+      // Undo, redo
+      command.undo();
+      EXPECT_EQ(model.asset.thumbnail, original);
+      EXPECT_EQ(model.images.size(), imageCount);
+      command.execute();
+      EXPECT_EQ(model.asset.thumbnail, static_cast<int>(imageCount));
+
+      const std::filesystem::path saved = m_tempDir / name;
+      ASSERT_TRUE(scene.save(saved));
+
+      nvvkgltf::Scene reloaded;
+      ASSERT_TRUE(reloaded.load(saved));
+      const tinygltf::Model& out = reloaded.getModel();
+      EXPECT_EQ(out.asset.version, "2.1");
+      ASSERT_GE(out.asset.thumbnail, 0);
+      ASSERT_LT(out.asset.thumbnail, static_cast<int>(out.images.size()));
+      const std::vector<unsigned char> bytes = imageBytes(out, out.asset.thumbnail);
+      nvvkgltf::LoadedImageData        decoded;
+      ASSERT_TRUE(nvvkgltf::loadFromMemory(decoded, bytes.data(), bytes.size(), true));
+      EXPECT_EQ(decoded.size.width, 32u);
+      EXPECT_EQ(decoded.size.height, 16u);
+    }
 }
 
 // An unsupported version is refused, not written as version 2.

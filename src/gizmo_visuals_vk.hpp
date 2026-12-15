@@ -28,9 +28,10 @@
 
 #include "gizmo_transform_vk.hpp"
 #include "gizmo_grid_vk.hpp"
+#include "gizmo_overlay_vk.hpp"
 
 //--------------------------------------------------------------------------------------------------
-// VisualHelpers: Manages 3D transform gizmo and grid visualization helpers
+// VisualHelpers: Manages 3D transform gizmo, grid and overlay visualization helpers
 //
 // Renders directly onto the provided target image (typically the tonemapped image)
 // using a dedicated helper depth buffer for self-occlusion, and samples the scene
@@ -40,6 +41,7 @@ class VisualHelpers
 {
 public:
   GridHelperVk      grid;
+  OverlayVk         overlay;  // world-space lines and points: layers added by whoever has something to show
   TransformHelperVk transform;
 
   struct Resources
