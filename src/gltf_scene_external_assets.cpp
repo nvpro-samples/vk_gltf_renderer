@@ -587,7 +587,18 @@ private:
 
     // Images of the file resolve from its own folder.
     std::error_code ec;
-    m_scene.m_imageSearchPaths.push_back(std::filesystem::absolute(x.dir, ec));
+    const std::filesystem::path imageDir   = std::filesystem::absolute(x.dir, ec);
+    bool                        registered = false;
+    for(size_t i = 0; i < m_scene.m_imageSearchPaths.size(); i++)
+    {
+      if(m_scene.m_imageSearchPaths[i] == imageDir)
+      {
+        registered = true;
+        break;
+      }
+    }
+    if(!registered)
+      m_scene.m_imageSearchPaths.push_back(imageDir);
 
     detail::rebaseImageUris(x.model, x.dir, m_sceneFile.dir);
     const std::vector<int> sharedImages  = shareImages(x.model);
@@ -682,7 +693,7 @@ private:
     if(image.uri.empty() || image.bufferView >= 0 || image.uri.rfind("data:", 0) == 0)
       return {};
     const std::filesystem::path found =
-        nvutils::findFile(nvutils::pathFromUtf8(tinygltf::utils::decodePathFromUri(image.uri)), m_scene.m_imageSearchPaths, false);
+        detail::findImageFile(nvutils::pathFromUtf8(tinygltf::utils::decodePathFromUri(image.uri)), m_scene.m_imageSearchPaths);
     return found.empty() ? std::string() : canonicalKey(found);
   }
 

@@ -41,7 +41,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include "gltf_bounding_volumes.hpp"  // BoundingVolumeState
-#include "gltf_scene_editor.hpp"  // PrimitiveKind, PrimitiveParams, ModelTailSizes, SceneGraphSnapshot
+#include "gltf_scene_editor.hpp"      // PrimitiveKind, PrimitiveParams, ModelTailSizes, SceneGraphSnapshot
 
 // Forward declarations
 namespace nvvkgltf {
@@ -704,14 +704,14 @@ private:
 //--------------------------------------------------------------------------------------------------
 // SetThumbnailCommand - Undo/redo for capturing the glTF 2.1 asset.thumbnail.
 //
-// SceneEditor::setThumbnail appends the new image at the tail and points asset.thumbnail at it; this command
-// (pushed via pushExecuted) undoes that: pop the image, restore the previous thumbnail index. Redo re-appends.
+// SceneEditor::setThumbnail overwrites the previous thumbnail's image in place (or appends one when a texture
+// uses it); this command (pushed via pushExecuted) undoes that with the ThumbnailEdit it returned. Redo repeats it.
 //--------------------------------------------------------------------------------------------------
 
 class SetThumbnailCommand : public ICommand
 {
 public:
-  SetThumbnailCommand(nvvkgltf::Scene& scene, int previousThumbnail);
+  SetThumbnailCommand(nvvkgltf::Scene& scene, nvvkgltf::SceneEditor::ThumbnailEdit edit);
   ~SetThumbnailCommand() override;
 
   void                      execute() override;
@@ -719,9 +719,9 @@ public:
   [[nodiscard]] std::string description() const override { return "Capture thumbnail"; }
 
 private:
-  nvvkgltf::Scene&                 m_scene;
-  int                              m_previous{-1};
-  std::unique_ptr<tinygltf::Image> m_image;
+  nvvkgltf::Scene&                     m_scene;
+  nvvkgltf::SceneEditor::ThumbnailEdit m_edit;
+  tinygltf::Image                      m_image;  // the captured image, for redo
 };
 
 //--------------------------------------------------------------------------------------------------

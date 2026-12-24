@@ -617,7 +617,7 @@ $$
 
 $D$ and $\mathrm{Vis}$ are in [2.3](#23-the-specular-brdf-d-g-and-the-visibility). The density $p_{coat}$ is the visible-normal density around $N_c$ ([3.7](#37-the-samplers)).
 
-Where it differs: everything below the coat gets the factor $(1-k_c)$, inside $k_{base}$. A view beyond the coat plane is mirrored for the density, so its support equals the support of the value. **[Ours]**: the specification also darkens the emission under the coat; the path tracer does not (the rasterizer does, by $1-k_c$).
+The coat leaves $(1-k_c)$ for the layers below it. A view beyond the coat plane is mirrored for the density so its support equals the support of the value. Emission also gets $(1-k_c)$, evaluated toward the observer on a hit, toward the receiver for a sampled triangle and along the launch direction for a photon. The triangle selection density still uses the constant emissive factor. See `emittedRadiance` in [pathtrace_functions.h.slang](../shaders/pathtrace_functions.h.slang).
 
 **In the code.** `coatShare` (stored in `View::kc`), `coatTerms` ($v_{coat}$ and $p_{coat}$), `ggxD`, `ggxVisibility`, `lobeValue` (`kLobeCoat`). Its multiple scattering is in [5.1](#51-multiple-scattering).
 
@@ -670,6 +670,10 @@ $$
 The value is $v_{btdf}$ of [4.5](#45-khr_materials_transmission) with this $\hat f_{btdf}$. **[Spec]** ([`KHR_materials_volume`](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_volume/README.md#attenuation)), on the denser side ($\eta_1>\eta_2$): the Schlick term uses the cosine on the less dense side, $\mu_o^2=1-(\eta_1/\eta_2)^2(1-\mu^2)$ with $\mu=|V\cdot H|$, and $\mathbf F_d=\mathbf 1$ when $\mu_o^2\le0$ (total internal reflection).
 
 Where it differs: total internal reflection belongs to the ggx lobe, not the btdf. With specular 0, $\mathbf F_d$ is 0 at $H=N$, yet tilted microfacets reflect totally; so `makeView` keeps a floor on the ggx share (`kMinSpecularShare`) for any dielectric that can reflect. **[Ours]**: when $\eta_1=\eta_2$ (`isIndexMatched`) the ray goes straight: a delta with $L=-V$ and density `kDirac`, and `evaluateMis` gives the lobe no value.
+
+**Matching air exactly.** At equal indices the dielectric Fresnel term vanishes at every angle. Schlick with $F_0=0$ and $F_{90}=1$ still reflects $(1-\mu)^5$ of the light, especially at grazing angles. [glTF Appendix B.3.6.2](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#appendix-b-brdf-implementation) describes this error.
+
+The renderer pairs a volume with air. For an IOR of exactly 1, `isIndexMatchedVolume` requires positive thickness, full transmission after texturing, and zero metallic, clearcoat and iridescence factors. In that case `evaluateMaterial` sets $F_{90}=0$ as well, so the sampler can drop the dielectric reflection lobe. `getShadowTransmission` also sets the boundary Fresnel loss to zero. The medium still absorbs and scatters light. The separate `isIndexMatched` test for straight transmission uses a tolerance to avoid a degenerate half vector. That tolerance does not switch off reflection.
 
 **In the code.** `isVolume`, `btdfTerms`, `dielectricFresnel` (`bsdf.h.slang`); `refractThrough` and `ggxSampleVndf` for the sampler; `refractionHalfVector` (same $H_t$, for tests); `btdfStraightWeight` for the delta; `extinctionCoefficient` (`bsdf_volume.h.slang`) for the medium.
 
@@ -770,7 +774,7 @@ Where it differs, **[Ours]**: the thin-walled mode adds no lobe. `evaluateMateri
 | Extension | What the code does |
 |---|---|
 | `KHR_materials_emissive_strength` | The host folds the strength into `emissiveFactor` (`src/gltf_material_cache.cpp`); the shader reads it into `MaterialCore::emissive`. |
-| `KHR_materials_unlit` | The path tracer returns the base color and ends the path. |
+| `KHR_materials_unlit` | After emission the path tracer adds the base color weighted by the path throughput and ends the path. |
 | `KHR_texture_transform` | `applyTextureTransform` on every texture read. |
 | `KHR_materials_variants` | The host picks the material of a variant. |
 | `KHR_materials_pbrSpecularGlossiness` (archived) | `convertSGToMR` converts it to metallic-roughness in `prepareMaterialCore` (`gltf_material_eval.h.slang`, called by `evaluateMaterialCore` and `evaluateMaterial`); a heuristic, **[Ours]**. |

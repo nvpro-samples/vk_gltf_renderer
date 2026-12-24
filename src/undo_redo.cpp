@@ -773,10 +773,10 @@ void ImportImageAsTextureCommand::undo()
 // SetThumbnailCommand
 //--------------------------------------------------------------------------------------------------
 
-SetThumbnailCommand::SetThumbnailCommand(nvvkgltf::Scene& scene, int previousThumbnail)
+SetThumbnailCommand::SetThumbnailCommand(nvvkgltf::Scene& scene, nvvkgltf::SceneEditor::ThumbnailEdit edit)
     : m_scene(scene)
-    , m_previous(previousThumbnail)
-    , m_image(std::make_unique<tinygltf::Image>(scene.getModel().images.back()))  // the image setThumbnail just appended
+    , m_edit(std::move(edit))
+    , m_image(scene.getModel().images[scene.getModel().asset.thumbnail])  // the image setThumbnail just made the thumbnail
 {
 }
 
@@ -784,12 +784,12 @@ SetThumbnailCommand::~SetThumbnailCommand() = default;
 
 void SetThumbnailCommand::execute()
 {
-  m_scene.editor().setThumbnail(*m_image);  // redo: LIFO, the previous thumbnail is back as it was
+  m_edit = m_scene.editor().setThumbnail(m_image);  // redo: LIFO, the scene is as it was before the first execute
 }
 
 void SetThumbnailCommand::undo()
 {
-  m_scene.editor().restoreThumbnail(m_previous);
+  m_scene.editor().restoreThumbnail(std::move(m_edit));
 }
 
 //--------------------------------------------------------------------------------------------------

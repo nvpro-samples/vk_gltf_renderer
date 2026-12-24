@@ -165,8 +165,9 @@ all into one `CausticParams` struct (`shaders/shaderio.h`) that the shaders read
 One GPU thread per photon (`causticMain` in `shaders/caustics.h.slang`, dispatched by `PathTracer::traceCaustics`):
 
 1. **Pick an emitter** the way the light sampler picks one (`causticEmit`): an emissive triangle (chosen in
-   proportion to its power), a punctual light, the sun, or the environment sky. Then a point on it; an
-   emissive texture multiplies the flux there, as in the light sampler (the pick ignores it).
+   proportion to its power), a punctual light, the sun, or the environment sky. For a triangle,
+   `emittedRadiance` applies the emissive texture and clearcoat attenuation at the sampled point
+   along the photon direction. Both leave the selection probability unchanged.
 2. **Aim** at a caster sphere (section 4.1). The aim of photon *i* in a frame is a point of a low-discrepancy
    sequence (`causticAim`, the R2 sequence), so a frame with few photons covers the target evenly, not in clumps.
 3. **Fly, bend, repeat** (`tracePhoton`): trace a ray; if it hits a caster, sample a refraction or reflection with the

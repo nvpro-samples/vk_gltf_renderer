@@ -203,6 +203,28 @@ float3 convertSGToMR(float3 diffuseColor, float3 specularColor, float glossiness
 }
 #endif
 
+// A volume scatter can skip the surface evaluation only if the roughness clamp
+// can use the metallic-roughness factor alone.
+bool hasConstantIsotropicRoughness(GltfShadeMaterial* material)
+{
+#if GLTF_USE_SPECULAR_GLOSSINESS
+  if(material->pbrModel != PbrModel::ePbrModelMetallicRoughness)
+    return false;
+#endif
+#if GLTF_USE_ANISOTROPY
+  if(material->anisotropyStrength != 0.0F)
+    return false;
+#endif
+  return !isTexturePresent(material->pbrMetallicRoughnessTexture);
+}
+
+// Also used for the path roughness clamp when a volume event precedes the surface.
+float2 metallicRoughnessAlpha(float roughness)
+{
+  float r = max(roughness, MICROFACET_MIN_ROUGHNESS);
+  return float2(r * r);
+}
+
 /*-------------------------------------------------------------------------------------------------
 # Function `prepareMaterialCore`
 > The core glTF material at the hit: base color, metallic, roughness, occlusion, normal map, emission and opacity, and the
@@ -261,8 +283,7 @@ void prepareMaterialCore(in GltfShadeMaterial material,
       roughness *= metallicRoughnessSample.g;
       metallic *= metallicRoughnessSample.b;
     }
-    roughness    = max(roughness, MICROFACET_MIN_ROUGHNESS);
-    mat.alpha    = float2(roughness * roughness);
+    mat.alpha    = metallicRoughnessAlpha(roughness);
     mat.metallic = clamp(metallic, 0.0F, 1.0F);
   }
 
@@ -299,6 +320,53 @@ void prepareMaterialCore(in GltfShadeMaterial material,
   mat.frame = bsdf::makeFrame(N, state.T);
 }
 
+#if GLTF_USE_IOR && GLTF_USE_VOLUME && GLTF_USE_TRANSMISSION
+// The current medium model pairs a glTF volume with air on either side.
+// Limit this exact Fresnel case to plain, fully transmissive dielectric volumes.
+bool isIndexMatchedVolume(GltfShadeMaterial m, float transmission)
+{
+  return m.ior == 1.0F && m.thicknessFactor > 0.0F && transmission == 1.0F && m.pbrMetallicFactor == 0.0F
+#if GLTF_USE_IRIDESCENCE
+         && m.iridescenceFactor == 0.0F
+#endif
+#if GLTF_USE_CLEARCOAT
+         && m.clearcoatFactor == 0.0F
+#endif
+      ;
+}
+#endif
+
+#if GLTF_USE_CLEARCOAT
+// KHR_materials_clearcoat. Sampled emitters need the same weight and normal as surface hits,
+// but neither the coat roughness nor the base material affects emitted radiance.
+void evaluateClearcoat(GltfShadeMaterial material,
+                       MeshState         state,
+                       Texture2D         images[],
+                       SamplerState      samplers[],
+                       GltfTextureInfo*  texInfos,
+                       out float         clearcoat,
+                       out float3        Nc)
+{
+  clearcoat = material.clearcoatFactor;
+  Nc        = state.N;  // the interpolated vertex normal: the base's normal map does not reach the coat
+  if(isTexturePresent(material.clearcoatTexture))
+  {
+    clearcoat *= getTexture(images, samplers, texInfos[material.clearcoatTexture], state.tc, state.texGrad).r;
+  }
+  if(isTexturePresent(material.clearcoatNormalTexture))
+  {
+    float3x3 tbn = float3x3(state.T, state.B, state.N);  // the coat's map sits on the surface frame, as the base's does
+    GltfTextureInfo normalTexInfo = texInfos[material.clearcoatNormalTexture];
+    float3          normal_vector = getTexture(images, samplers, normalTexInfo, state.tc, state.texGrad).xyz;
+    normal_vector                 = normal_vector * 2.0F - 1.0F;
+    normal_vector                 = decodeTangentSpaceNormal(normal_vector, normalTexInfo);
+    const float coatScale         = unpackNormalScale(material.normalScales, 1u);
+    normal_vector *= float3(coatScale, coatScale, 1.0F);
+    Nc = normalize(mul(normal_vector, tbn));
+  }
+}
+#endif
+
 /*-------------------------------------------------------------------------------------------------
 # Function `evaluateMaterialCore`
 > From the incoming `material` and `mesh` info, return the `bsdf::MaterialCore` the core BSDF takes (bsdf::evaluateCore, bsdf::sampleCore):
@@ -324,7 +392,7 @@ bsdf::Material evaluateMaterial(in GltfShadeMaterial material, MeshState state, 
 
   // Resolved at the end, when the frame is final and the indices are known
   float3 specularColor      = float3(1.0F);
-  float3 Nc                 = float3(0.0F, 0.0F, 1.0F);  // the clearcoat normal (world), the shading normal by default
+  float3 Nc                 = float3(0.0F, 0.0F, 1.0F);  // world-space coat normal, unused when the coat is disabled
   float  clearcoatRoughness = 0.0F;
   float  sheenRoughness     = 0.0F;
   float3 transmissionColor  = float3(1.0F);  // the tint of the specular BTDF: the material's baseColor
@@ -400,29 +468,12 @@ bsdf::Material evaluateMaterial(in GltfShadeMaterial material, MeshState state, 
   // thin-walled mode repurposes the diffuse-transmission lobes and must not be clobbered by it.
 
 #if GLTF_USE_CLEARCOAT
-  // KHR_materials_clearcoat
-  mat.clearcoat      = material.clearcoatFactor;
+  evaluateClearcoat(material, state, images, samplers, texInfos, mat.clearcoat, Nc);
   clearcoatRoughness = material.clearcoatRoughness;
-  Nc                 = state.N;  // the interpolated vertex normal: the base's normal map does not reach the coat
-  if(isTexturePresent(material.clearcoatTexture))
-  {
-    mat.clearcoat *= getTexture(images, samplers, texInfos[material.clearcoatTexture], state.tc, state.texGrad).r;
-  }
   if(isTexturePresent(material.clearcoatRoughnessTexture))
   {
     clearcoatRoughness *=
         getTexture(images, samplers, texInfos[material.clearcoatRoughnessTexture], state.tc, state.texGrad).g;
-  }
-  if(isTexturePresent(material.clearcoatNormalTexture))
-  {
-    float3x3 tbn = float3x3(state.T, state.B, state.N);  // the coat's map sits on the surface frame, as the base's does
-    GltfTextureInfo normalTexInfo = texInfos[material.clearcoatNormalTexture];
-    float3          normal_vector = getTexture(images, samplers, normalTexInfo, state.tc, state.texGrad).xyz;
-    normal_vector                 = normal_vector * 2.0F - 1.0F;
-    normal_vector                 = decodeTangentSpaceNormal(normal_vector, normalTexInfo);
-    const float coatScale         = unpackNormalScale(material.normalScales, 1u);
-    normal_vector *= float3(coatScale, coatScale, 1.0F);
-    Nc = normalize(mul(normal_vector, tbn));
   }
   clearcoatRoughness = max(clearcoatRoughness, 0.001F);
 #endif
@@ -631,7 +682,11 @@ bsdf::Material evaluateMaterial(in GltfShadeMaterial material, MeshState state, 
   // The dielectric: F0 of the interface between the two sides (the same from either side; an index of 0 is the infinite
   // one of KHR_materials_ior, whose Fresnel term is 1), scaled and tinted by KHR_materials_specular; F90 is `specular`
   const float etaRatio = (mat.eta.x > 0.0F) ? mat.eta.y / mat.eta.x : 0.0F;
-  mat.f0               = min(float3(bsdf::dielectricF0(etaRatio)) * specularColor, float3(1.0F)) * mat.f90;
+#if GLTF_USE_IOR && GLTF_USE_VOLUME && GLTF_USE_TRANSMISSION
+  if(isIndexMatchedVolume(material, mat.transmission))
+    mat.f90 = 0.0F;
+#endif
+  mat.f0 = min(float3(bsdf::dielectricF0(etaRatio)) * specularColor, float3(1.0F)) * mat.f90;
   mat.specularColor = specularColor;  // as authored, for the debug view: f0 above cannot give it back where F0 or the factor is 0
 
   mat.alphaCoat         = clearcoatRoughness * clearcoatRoughness;

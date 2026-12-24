@@ -1326,10 +1326,11 @@ void GltfRenderer::onPostRender()
   }
 }
 
-// The viewport as the glTF 2.1 asset.thumbnail. The image is appended and made the thumbnail through the editor, so
-// it is undoable, shows in Asset Info at once, and is written by the next save like any image; findGltf21Feature then
-// makes that save a glTF 2.1 file (the save prompt that already exists asks first). The image it replaces stays in
-// the model, since undo brings it back and a texture may use it: delete it in Elements > Images if it is not needed.
+// The viewport as the glTF 2.1 asset.thumbnail. The image is made the thumbnail through the editor, so it is
+// undoable, shows in Asset Info at once, and is written by the next save like any image; findGltf21Feature then
+// makes that save a glTF 2.1 file (the save prompt that already exists asks first). It overwrites the previous
+// thumbnail's image, so a re-capture leaves one image, not two; a texture that shares that image keeps it, and the
+// capture is appended instead.
 void GltfRenderer::captureThumbnail()
 {
   nvvkgltf::Scene* scene = m_resources.getScene();
@@ -1355,12 +1356,12 @@ void GltfRenderer::captureThumbnail()
   }
 
   tinygltf::Image image;
-  image.name         = "thumbnail";
-  image.mimeType     = encoded.mimeType;
-  image.image        = std::move(encoded.bytes);
-  image.as_is        = true;  // the encoded file, not decoded pixels (see the image writer in Scene::save)
-  const int previous = scene->editor().setThumbnail(std::move(image));
-  m_undoStack.pushExecuted(std::make_unique<SetThumbnailCommand>(*scene, previous));
+  image.name     = "thumbnail";
+  image.mimeType = encoded.mimeType;
+  image.image    = std::move(encoded.bytes);
+  image.as_is    = true;  // the encoded file, not decoded pixels (see the image writer in Scene::save)
+  auto edit      = scene->editor().setThumbnail(std::move(image));
+  m_undoStack.pushExecuted(std::make_unique<SetThumbnailCommand>(*scene, std::move(edit)));
   notify("Thumbnail captured", false);
 }
 
@@ -1467,9 +1468,42 @@ void GltfRenderer::applyPendingTextureTailSync()
   if(newTexture < firstTexture)
     m_thumbnailCache.clearDeferred();
 
-  resetFrame();
+  // An image appended or removed without a texture (the asset.thumbnail) is never sampled by a render, so the
+  // accumulated frames stay valid. Only a change to the texture list can alter the picture.
+  if(newTexture != firstTexture)
+    resetFrame();
   m_sceneBrowser.markCachesDirty();
   m_inspector.refreshTextureNames();
+}
+
+// Consume DirtyFlags::thumbnailReplaced at frame top: the asset.thumbnail's image got new bytes in place. Only that
+// image is reloaded. No render reads it, so the accumulation keeps going; the UI descriptors keyed on its old view
+// are parked and the panels pick up the new one. The image is looked up from asset.thumbnail now, so it follows any
+// image removal or insertion since the capture. If a texture has come to use it since, an in-place reload would leave
+// that texture on a retired view, so the full texture rebuild (which reloads every image) takes over.
+void GltfRenderer::applyPendingImageReplace()
+{
+  nvvkgltf::Scene* scene = m_resources.getScene();
+  if(!scene || !scene->getDirtyFlags().thumbnailReplaced)
+    return;
+  scene->getDirtyFlags().thumbnailReplaced = false;
+
+  const int imageIndex = scene->getModel().asset.thumbnail;
+  if(!scene->editor().canReloadImageInPlace(imageIndex))
+  {
+    if(imageIndex >= 0 && imageIndex < static_cast<int>(scene->getModel().images.size()))
+      scene->getDirtyFlags().texturesChanged = true;  // consumed at the next frame top
+    return;
+  }
+
+  VkCommandBuffer cmd{};
+  nvvk::beginSingleTimeCommands(cmd, m_device, m_transientCmdPool);
+  m_resources.sceneVk.replaceImage(cmd, m_resources.staging, *scene, static_cast<size_t>(imageIndex));
+  NVVK_CHECK(vkEndCommandBuffer(cmd));
+  m_loadPipeline.enqueue(cmd);
+
+  m_thumbnailCache.clearDeferred();
+  m_sceneBrowser.markCachesDirty();
 }
 
 // Consume pending sampler edits (DirtyFlags::samplers) at frame top: an Inspector wrap/filter edit
@@ -1515,6 +1549,7 @@ void GltfRenderer::onUIRender()
   applyPendingEnvironmentRefresh();  // frame-top: re-bake / rebind the environment after a sky change (see method)
   applyPendingTextureRebuild();   // frame-top: full GPU texture rebuild for a prior-frame structural edit (see method)
   applyPendingTextureTailSync();  // frame-top: incremental append/remove for a prior-frame import/undo/redo (see method)
+  applyPendingImageReplace();     // frame-top: reload the thumbnail image a prior-frame capture/undo/redo overwrote
   applyPendingSamplerUpdate();    // frame-top: in-place VkSampler update for a prior-frame sampler wrap/filter edit
   // File > Render Image: the targets take the image's size, or give the viewport's back. Here and not in
   // onRender(): the resize replaces the viewport image's ImGui descriptor, which the panels record
@@ -4954,12 +4989,14 @@ void GltfRenderer::reconcileAnimationGpuState(VkCommandBuffer cmd)
   const bool              pendingTextures    = scn.getDirtyFlags().texturesChanged;
   const bool              pendingTextureTail = scn.getDirtyFlags().texturesTailChanged;
   std::unordered_set<int> pendingSamplers    = std::move(scn.getDirtyFlags().samplers);
+  const bool              pendingThumbnail   = scn.getDirtyFlags().thumbnailReplaced;  // applyPendingImageReplace()
   std::unordered_set<int> pendingMaterials   = std::move(scn.getDirtyFlags().materials);
   std::unordered_set<int> pendingLights      = std::move(scn.getDirtyFlags().lights);
   scn.clearDirtyFlags();
   scn.getDirtyFlags().texturesChanged     = pendingTextures;
   scn.getDirtyFlags().texturesTailChanged = pendingTextureTail;
   scn.getDirtyFlags().samplers            = std::move(pendingSamplers);
+  scn.getDirtyFlags().thumbnailReplaced   = pendingThumbnail;
   scn.getDirtyFlags().materials           = std::move(pendingMaterials);
   scn.getDirtyFlags().lights              = std::move(pendingLights);
 }
@@ -5203,9 +5240,11 @@ void GltfRenderer::updateSceneChanges_Finalize(VkCommandBuffer cmd, bool changed
   // (applyPendingSamplerUpdate()), not here, so an Inspector edit made this frame must survive until then.
   if(nvvkgltf::Scene* s = m_resources.getScene())
   {
-    std::unordered_set<int> pendingSamplers = std::move(s->getDirtyFlags().samplers);
+    std::unordered_set<int> pendingSamplers  = std::move(s->getDirtyFlags().samplers);
+    const bool              pendingThumbnail = s->getDirtyFlags().thumbnailReplaced;  // same: consumed at frame top
     s->clearDirtyFlags();
-    s->getDirtyFlags().samplers = std::move(pendingSamplers);
+    s->getDirtyFlags().samplers          = std::move(pendingSamplers);
+    s->getDirtyFlags().thumbnailReplaced = pendingThumbnail;
   }
 
 #ifndef NDEBUG

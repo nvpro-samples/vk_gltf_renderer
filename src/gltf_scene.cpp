@@ -1376,18 +1376,18 @@ void nvvkgltf::Scene::resolveImageURIs()
 
     const std::string uriDecoded = tinygltf::utils::decodePathFromUri(image.uri);
 
-    if(!nvutils::findFile(nvutils::pathFromUtf8(uriDecoded), m_imageSearchPaths, false).empty())
+    if(!findImageFile(nvutils::pathFromUtf8(uriDecoded), m_imageSearchPaths).empty())
       continue;
 
-    std::filesystem::path origPath(uriDecoded);
+    std::filesystem::path origPath = nvutils::pathFromUtf8(uriDecoded);
     std::string           origExt = origPath.extension().string();
 
     for(auto ext : kFallbackExtensions)
     {
       if(ext == origExt)
         continue;
-      std::string candidate = std::filesystem::path(uriDecoded).replace_extension(ext).string();
-      if(!nvutils::findFile(nvutils::pathFromUtf8(candidate), m_imageSearchPaths, false).empty())
+      const std::string candidate = nvutils::utf8FromPath(std::filesystem::path(origPath).replace_extension(ext));
+      if(!findImageFile(nvutils::pathFromUtf8(candidate), m_imageSearchPaths).empty())
       {
         LOGW("Image \"%s\" not found on disk; using \"%s\" instead.\n", image.uri.c_str(), candidate.c_str());
         // `candidate` is a decoded filesystem path; re-encode before storing so URIDecode round-trips it.
@@ -2751,7 +2751,11 @@ void nvvkgltf::Scene::clearParsedData()
   m_nodesLocalMatrices.clear();
   m_numTriangles = 0;
   m_sceneBounds  = {};
+  // The thumbnail's new bytes live in the model and are not derived from the parse, so a re-parse (a structural
+  // edit between a capture and the next frame top) must not forget that the GPU image still has to be reloaded.
+  const bool thumbnailReplaced = m_dirtyFlags.thumbnailReplaced;
   m_dirtyFlags.clear();
+  m_dirtyFlags.thumbnailReplaced = thumbnailReplaced;
   m_gpuStaleNodes.clear();  // node IDs are scene-relative; must not survive into a newly parsed model
 
   // Invalidate the shaded-nodes cache: m_dirtyFlags.clear() wiped the signals the reconcile

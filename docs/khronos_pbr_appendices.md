@@ -130,8 +130,9 @@ $$
 
 with $\boldsymbol\beta$ the throughput *after* the scattering weight and $\mathbf T_{sh}$ the shadow transmittance of B.8, started inside the medium
 (`initialInside = true`, with the medium's extinction). The code uses `radianceOverPdf` for $\mathbf L_e/p_\ell$. A light that gives nothing at this point
-(a spot whose cone misses it) is skipped before the shadow ray. **In the code.** `volumeScatterNEE(raytracer, medium, scatterPos, wiBeforeScatter,
-throughput, seed)` (`pathtrace_functions.h.slang`).
+(a spot whose cone misses it) is skipped before the shadow ray. For ray query, `volumeScatterNEE` stores the
+weighted sample in `BounceScratch` for the shadow trace shared with surface lighting. The ray tracing pipeline evaluates visibility
+immediately. Both apply the same transmittance before volume roulette.
 
 ### B.4 Absorption-only media
 
@@ -157,8 +158,8 @@ $$
 
 and $\boldsymbol\beta$ is divided by $q$ when the path survives. **[Ours]** The cap is close to 1 so that a dense, non-absorbing medium, where $\boldsymbol\beta$
 stays near 1, does not lose paths at every event. A lower cap would raise the variance or delay convergence. Roulette still divides the surviving weights by
-$q$, so the cap does not darken the expected result. **In the code.** `processVolumeSegment` (`pathtrace_functions.h.slang`): returns `eSurfaceHit` when the
-ray reaches the surface, `eVolumeContinue` after a scatter (which skips the surface-depth increment), `eBreak` when roulette ends the path.
+$q$, so the cap does not darken the expected result. **In the code.** `processVolumeSegment` returns `eSurfaceHit` when the ray reaches the surface and `eVolumeContinue` after a scatter.
+On `eVolumeContinue`, `pathTrace` samples direct lighting and applies volume roulette without incrementing the surface depth.
 
 ```mermaid
 flowchart TD
@@ -563,14 +564,14 @@ Each row is a place where the specification leaves room or the code does otherwi
 | Core alone, [3.6](khronos_pbr_implementation.md#36-sample), [5.3](khronos_pbr_implementation.md#53-numerical-guards) | n/a | `coreSpecularShare` (floor `kMinSpecularShare`, a cap just below 1); near mirror below `kMirrorAlpha` (`isMirror`, `isMirrorCore`) | nothing |
 | Dielectric's selection share, [3.4](khronos_pbr_implementation.md#34-makeview-what-depends-on-the-view-only) | values only | $p=\operatorname{clamp}(\tfrac13\sum\mathbf F_d(N\cdot V),p_{floor},s_{max})$; $p_{floor}=$ `kMinSpecularShare` if the dielectric can reflect | nothing: any positive share is unbiased |
 | `ior` 0, [4.1](khronos_pbr_implementation.md#41-khr_materials_ior) (`IOR-3`, `IOR-4`) | $F=1$, dispersion none | both done; refraction at `ior` 0 unchecked | add the check |
-| Emission under the coat, [4.3](khronos_pbr_implementation.md#43-khr_materials_clearcoat) (`CC-5`, open) | $\mathbf e(1-cF_c)$ | not applied | apply in hit, emissive-triangle sampling and photons together |
+| Emission under the coat, [4.3](khronos_pbr_implementation.md#43-khr_materials_clearcoat) (`CC-5`) | $\mathbf e(1-cF_c)$ | hits, light samples and photons | [render test](../tests/render/emissive_texture.py) covers visible and sampled emission |
 | Coat normal, [4.3](khronos_pbr_implementation.md#43-khr_materials_clearcoat) (`CC-4`, fixed) | no mapping without `clearcoatNormalTexture` | $N_c$ is the interpolated vertex normal | automated check |
 | Sheen scaling, [4.4](khronos_pbr_implementation.md#44-khr_materials_sheen) (`SH-4`, `SH-7`) | view-only form allowed; no clamp on the visibility | view-only $1-\max_3(\mathbf c_{sh})E_{sh}$; no clamp (the Sample Renderer clamps to 1) | two-direction form; add the clamp |
 | Sheen sampler, table | no sampler | v-cavity sampler; $E_{sh}$ from the table, no fallback | a fallback fit |
 | Fresnel angle of transmission, [4.5](khronos_pbr_implementation.md#45-khr_materials_transmission) (`TR-6`) | not stated | $k_T=1-\max_3\mathbf F_d(N\cdot V)$ | if the angle is named |
 | Masking in the BTDF, [4.5](khronos_pbr_implementation.md#45-khr_materials_transmission) (`TR-3`) | separable | separable; weight is $G_1(L)$ | with the specification |
 | Total internal reflection, [4.6](khronos_pbr_implementation.md#46-khr_materials_volume) (`VOL-4`, `SPC-5`) | Fresnel given; lobe not | the ggx lobe, once; btdf zero on the view's side | move to `btdfTerms`, keep the furnace at 1 |
-| Same-index boundary (`VOL-7`) | not treated | delta transmission (`isIndexMatched`) | nothing |
+| Same-index boundary ([4.6](khronos_pbr_implementation.md#46-khr_materials_volume), `VOL-7`, `VOL-8`) | Appendix B.3.6.2 discusses excess Schlick reflection | Straight transmission (`isIndexMatched`) and zero dielectric reflection for qualifying volumes matching air exactly (`isIndexMatchedVolume`) | Nested media would need the surrounding index |
 | Basic radiance, one medium | not stated | transports $L/\eta^2$; nested media not tracked | a medium stack |
 | Diffuse transmission, [4.7](khronos_pbr_implementation.md#47-khr_materials_diffuse_transmission-draft) | BTDF $\mathbf c_{dt}/\pi$ | lights reach from both sides (`lightsFromBothSides`, `lightCullNormal`) | if the extension changes (draft) |
 | Anisotropy, [4.8](khronos_pbr_implementation.md#48-khr_materials_anisotropy) | visibility clamped to $[0,1]$ | unclamped; other lobes isotropic | nothing |

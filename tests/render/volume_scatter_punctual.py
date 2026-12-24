@@ -202,14 +202,16 @@ def center_luminance(path):
 # Test driver
 # ---------------------------------------------------------------------------------------------
 
-def render(exe, scene_path, output_path, technique):
+def render(exe, scene_path, output_path, technique, *, samples=SAMPLES):
     cmd = [str(exe), "--headless", "--size", str(IMAGE_SIZE), str(IMAGE_SIZE),
            "--scenefile", str(scene_path), "--envSystem", "2", "--renderSystem", "0",
            "--ptTechnique", str(technique),
            # Without it the shadow ray stops at the fog cube's own transmissive boundary: the light
            # then reaches the medium only through a refracting interface, which NEE cannot sample.
            "--ptShadowTransmission", "1",
-           "--frames", "0", "--ptMaxSamples", str(SAMPLES), "--ptFireflyClamp", "0", "--output", str(output_path)]
+           # The random sequence uses the frame index. Auto SPP makes it depend on GPU timing.
+           "--ptSamples", "1", "--frames", "0", "--ptMaxSamples", str(samples), "--ptFireflyClamp", "0",
+           "--output", str(output_path)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0 or not output_path.exists():
         sys.exit(f"render failed ({result.returncode}): {' '.join(cmd)}\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}")

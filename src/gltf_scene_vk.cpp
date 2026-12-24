@@ -38,6 +38,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include "gltf_scene_editor.hpp"          // SceneEditor::canReloadImageInPlace
 #include "shaders/gltf_scene_io.h.slang"  // Shared between host and device (local fork)
 
 #include "nvutils/file_mapping.hpp"
@@ -51,6 +52,7 @@
 #include "nvvk/mipmaps.hpp"
 
 #include "gltf_scene_vk.hpp"
+#include "gltf_scene_loading.hpp"
 #include "load_progress.hpp"
 #include "gltf_scene_animation.hpp"
 #include "gltf_image_loader.hpp"
@@ -1460,7 +1462,7 @@ std::filesystem::path nvvkgltf::SceneVk::resolveImageDiskPath(const tinygltf::Mo
   if(!gltfImage.uri.empty() && gltfImage.bufferView < 0 && (gltfImage.uri.size() < 5 || gltfImage.uri.compare(0, 5, "data:") != 0))
   {
     const std::string uriDecoded = tinygltf::utils::decodePathFromUri(gltfImage.uri);
-    diskPath                     = nvutils::findFile(nvutils::pathFromUtf8(uriDecoded), imageSearchPaths, false);
+    diskPath                     = detail::findImageFile(nvutils::pathFromUtf8(uriDecoded), imageSearchPaths);
   }
   return diskPath;
 }
@@ -1817,6 +1819,26 @@ void nvvkgltf::SceneVk::syncTextureTail(VkCommandBuffer cmd, nvvk::CmdUploaderIn
 }
 
 //--------------------------------------------------------------------------------------------------
+// Reload one unused image in place -- see header. Same load + materialize steps as the grow branch of
+// syncTextureTail, for a single slot that already exists.
+void nvvkgltf::SceneVk::replaceImage(VkCommandBuffer cmd, nvvk::CmdUploaderInterface& staging, nvvkgltf::Scene& scn, size_t imageIndex)
+{
+  const tinygltf::Model& model = scn.getModel();
+  if(imageIndex >= m_images.size() || imageIndex >= model.images.size()
+     || !scn.editor().canReloadImageInPlace(static_cast<int>(imageIndex)))
+    return;  // a texture would keep the retired view
+
+  destroyImageDeferred(m_images[imageIndex].imageTexture);  // an in-flight frame may still sample the old view
+  m_images[imageIndex] = SceneImage{};
+
+  m_images[imageIndex].imgName = getImageName(model.images[imageIndex], imageIndex);
+  loadImage(resolveImageDiskPath(model, resolveImageSearchPaths(scn), imageIndex), model, imageIndex);  // failure -> default below
+  syncTinyGltfImageDimensionsFromLoadedImages(scn.getModel(), m_images);
+  materializeImage(cmd, staging, imageIndex);
+  staging.cmdUploadAppended(cmd);
+}
+
+//--------------------------------------------------------------------------------------------------
 // Merge/reference append rebuild -- see header. Mirrors create()'s sequence but replaces destroy() with
 // destroyGeometry() (existing textures/images/samplers/material buffers survive) and createTextureImages()
 // with syncTextureTail() (only the new tail images are loaded). Geometry, render nodes, materials and
@@ -2054,7 +2076,10 @@ bool nvvkgltf::SceneVk::loadImage(const std::filesystem::path& diskPath, const t
   }
   else
   {
-    LOGW("Image %" PRIu64 " has no data source (no bufferView, no stored data, and no URI).\n", imageID);
+    if(!gltfImage.uri.empty())
+      LOGW("The file for image %" PRIu64 " (%s) could not be found.\n", imageID, gltfImage.uri.c_str());
+    else
+      LOGW("Image %" PRIu64 " has no data source (no bufferView, no stored data, and no URI).\n", imageID);
     return false;
   }
 

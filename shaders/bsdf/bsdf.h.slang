@@ -404,10 +404,15 @@ float3 multiScatter(float E, float3 f0)
 // Extension: KHR_materials_clearcoat: the coat is a dielectric of index 1.5 whatever the base's index (CC-3), so its F0 is 0.04.
 static const float kCoatF0 = 0.04;
 
-// Extension: KHR_materials_clearcoat: the share of the coat at the local view V, clearcoat * F(V.Nc); 0 without a coat.
+// The same Fresnel term layers both the BSDF and emission. Nc and V must be in the same frame.
+float coatShare(float clearcoat, float3 Nc, float3 V)
+{
+  return clearcoat > 0.0 ? clearcoat * schlick(kCoatF0, 1.0, abs(dot(Nc, V))) : 0.0;
+}
+
 float coatShare(Material m, float3 V)
 {
-  return m.clearcoat > 0.0 ? m.clearcoat * schlick(kCoatF0, 1.0, abs(dot(m.Nc, V))) : 0.0;
+  return coatShare(m.clearcoat, m.Nc, V);
 }
 
 // Core: the view-dependent terms of the base, with the layers above it: KHR_materials_clearcoat (kc), KHR_materials_sheen (the albedo

@@ -24,14 +24,21 @@
 //-----------------------------------------------------------------------
 
 //-----------------------------------------------------------------------
-// Direct light structure
+// A mesh light can defer shading until the shadow ray reaches it.
 //-----------------------------------------------------------------------
+struct EmitterPoint
+{
+  int    index = -1;
+  float2 bary;
+};
+
 struct DirectLight
 {
-  float3 direction;        // Direction to the light
-  float3 radianceOverPdf;  // Radiance over pdf
-  float  distance;         // Distance to the light
-  float  pdf;              // Probability of sampling this light
+  EmitterPoint emitter;
+  float3       direction;        // Direction to the light
+  float3       radianceOverPdf;  // Unit weight for a deferred mesh light.
+  float        distance;         // Distance to the light
+  float        pdf;              // Probability of sampling this light
 };
 
 //-----------------------------------------------------------------------
@@ -471,6 +478,10 @@ float3 getShadowTransmission(GltfRenderNode      renderNode,
   float cosTheta = abs(dot(rayDirection, normal));
 #if GLTF_USE_IOR
   float fresnel = bsdf::schlick(bsdf::dielectricF0(mat.ior), 1.0F, cosTheta);
+#if GLTF_USE_VOLUME
+  if(isIndexMatchedVolume(mat, tFactor))
+    fresnel = 0.0F;
+#endif
 #else
   float fresnel = bsdf::schlick(bsdf::dielectricF0(1.5F), 1.0F, cosTheta);
 #endif
@@ -628,7 +639,7 @@ struct EmissiveSample
 {
   float3 direction;  // from the shading point toward the sampled point on the emitter
   float  distance;   // shadow-ray TMax (stops just short of the emitter surface)
-  float3 radiance;   // emitted radiance of the triangle
+  float2 bary;       // sampled barycentrics on the emitter
   float  pdf;        // solid-angle pdf of the sample; 0 when the sample is invalid
 };
 
@@ -655,31 +666,45 @@ int selectEmissiveTriangle(float u01)
   return (uf < et.aliasProb) ? bin : int(et.aliasIndex);
 }
 
-// Emissive texture of an emissive triangle at the point with barycentrics (1-b1-b2, b1, b2);
-// float3(1) when the material has none. Mirrors gltf_material_eval.h.slang's emissive term, but
-// always at the sharpest mip: this is shared by the light sampler and the photon emitter, which
-// draw points on the triangle and weigh them by the same selection pdf (the constant radiance).
-float3 emissiveTextureAt(EmissiveTriangle et, float b1, float b2)
+// The light sampler and photon emitter both use mip zero. Texture and directional coat
+// attenuation affect radiance only. Triangle selection and MIS use et.radiance.
+float3 emittedRadiance(EmissiveTriangle et, float b1, float b2, float3 outgoing)
 {
-  if(!hasFlag(int(et.flags), EmissiveTriangleFlags::eEmissiveTriangleTextured))
-    return float3(1.0F);  // a flat emitter: no node or material to read
+  const bool textured = hasFlag(int(et.flags), EmissiveTriangleFlags::eEmissiveTriangleTextured);
+#if !GLTF_USE_CLEARCOAT
+  if(!textured)
+    return et.radiance;
+#endif
 
-  GltfRenderNode     node = pushConst.gltfScene.renderNodes[et.renderNodeID];
-  GltfShadeMaterial* mats = pushConst.gltfScene->materials;
-  GltfShadeMaterial  mat  = mats[max(0, node.materialID)];
-  if(!isTexturePresent(mat.emissiveTexture))
-    return float3(1.0F);
-
-  GltfRenderPrimitive prim    = pushConst.gltfScene.renderPrimitives[et.renderPrimID];
-  uint3               idx     = getTriangleIndices(prim, int(et.triangleID));
-  GltfTextureInfo     texInfo = pushConst.gltfScene->textureInfos[mat.emissiveTexture];
-  return max(float3(0.0F), sampleShadowTexture(prim, texInfo, idx, float3(1.0 - b1 - b2, b1, b2)).rgb);
+  GltfRenderNode      node     = pushConst.gltfScene.renderNodes[et.renderNodeID];
+  GltfRenderPrimitive prim     = pushConst.gltfScene.renderPrimitives[et.renderPrimID];
+  GltfShadeMaterial   mat      = pushConst.gltfScene->materials[max(0, node.materialID)];
+  GltfTextureInfo*    texInfos = pushConst.gltfScene->textureInfos;
+  const float3        bary     = float3(1.0 - b1 - b2, b1, b2);
+  float3              Le       = et.radiance;
+  if(textured && isTexturePresent(mat.emissiveTexture))
+  {
+    uint3 idx = getTriangleIndices(prim, int(et.triangleID));
+    Le *= max(float3(0.0F), sampleShadowTexture(prim, texInfos[mat.emissiveTexture], idx, bary).rgb);
+  }
+#if GLTF_USE_CLEARCOAT
+  if(mat.clearcoatFactor > 0.0F)
+  {
+    HitState  hit  = getHitState(prim, bary, node.worldToObject, node.objectToWorld, int(et.triangleID), -outgoing);
+    MeshState mesh = MeshState(hit.nrm, hit.tangent, hit.bitangent, hit.geonrm, hit.uv, false, 0.0F);
+    float     clearcoat;
+    float3    Nc;
+    evaluateClearcoat(mat, mesh, allImages, allSamplers, texInfos, clearcoat, Nc);
+    Le *= 1.0 - bsdf::coatShare(clearcoat, Nc, outgoing);
+  }
+#endif
+  return Le;
 }
 
 // Power-weighted sample of emissive triangle `emissiveIndex` as seen from `shadingPos`.
 EmissiveSample sampleEmissiveTriangle(int emissiveIndex, float3 shadingPos, inout uint seed)
 {
-  EmissiveSample es = {float3(0, 0, 1), 0.0, float3(0), 0.0};
+  EmissiveSample es = {float3(0, 0, 1), 0.0, float2(0), 0.0};
 
   EmissiveTriangle et = pushConst.gltfScene.emissiveTriangles[emissiveIndex];
   float3           p0, p1, p2;
@@ -720,7 +745,7 @@ EmissiveSample sampleEmissiveTriangle(int emissiveIndex, float3 shadingPos, inou
   // absolute offset rather than a dist-relative one: scaling by dist skips a large segment in front
   // of a far emitter (missed occluders -> light leak). Clamp so very near emitters stay positive.
   es.distance = dist - min(dist * 0.5f, 1e-2f);
-  es.radiance = et.radiance * emissiveTextureAt(et, b1, b2);
+  es.bary     = float2(b1, b2);
 
   // Power-weighted solid-angle pdf; the triangle area cancels (see header). Uses the defensive
   // luminance so it matches the host selection weight.
@@ -773,9 +798,11 @@ void sampleLights(in float3       pos,
                   inout uint      seed,
                   out DirectLight directLight,
                   in bool         isVolumeSample      = false,
-                  in bool         lightsFromBothSides = false)
+                  in bool         lightsFromBothSides = false,
+                  in bool         deferEmission       = false)
 {
   float3 radiance             = float3(0.0f);
+  directLight.emitter         = {-1, float2(0.0F)};
   directLight.pdf             = 0.0f;
   directLight.distance        = INFINITE;
   directLight.radianceOverPdf = float3(0.0f);
@@ -840,9 +867,21 @@ void sampleLights(in float3       pos,
       if(es.pdf > 0.0)
       {
         // es.pdf already includes the power-weighted selection; fold in the emissive sub-weight.
-        float pdfLight  = emissiveWeight * es.pdf;
-        radiance        = es.radiance / (lightWeight * pdfLight);
-        directLight.pdf = pdfLight;  // left as 0 otherwise -> caller skips NEE
+        directLight.pdf = emissiveWeight * es.pdf;
+#if GLTF_USE_CLEARCOAT
+        // At a surface we can wait for visibility before building the emitter's second shading frame.
+        // Volume lighting and the shadow catcher need the incident radiance immediately.
+        if(deferEmission)
+        {
+          directLight.emitter = {tri, es.bary};
+          radiance            = float3(1.0F);
+        }
+        else
+#endif
+        {
+          EmissiveTriangle et = pushConst.gltfScene.emissiveTriangles[tri];
+          radiance = emittedRadiance(et, es.bary.x, es.bary.y, -es.direction) / (lightWeight * directLight.pdf);
+        }
       }
     }
   }
@@ -985,14 +1024,14 @@ float3 evalCameraBackground(float3 direction, SceneFrameInfo* frameInfo)
 // evaluated: an unoccluded catcher returns the background unchanged, whatever colour the plane is,
 // and a shadow carries the colour and the strength of the light it blocks. The catcher ends the
 // path here; whether it goes on to reflect is shadeInfinitePlane's. See docs/shadow_catcher.md.
-void handleShadowCatcher(IRaytracer      raytracer,
-                         HitState        hit,
-                         RayDesc         ray,
+void handleShadowCatcher(IRaytracer            raytracer,
+                         HitState              hit,
+                         RayDesc               ray,
                          inout PathTracerState pt,
-                         inout uint      seed,
-                         bool            shadowInside,      // the catcher lies inside a medium...
-                         float3          shadowExtinction,  // ...of this extinction
-                         SceneFrameInfo* frameInfo)
+                         inout uint            seed,
+                         bool                  shadowInside,      // the catcher lies inside a medium...
+                         float3                shadowExtinction,  // ...of this extinction
+                         SceneFrameInfo*       frameInfo)
 {
   // The same light sample on both sides of the ratio cancels most of the sampling noise, and
   // sampleLights() covers the environment, the punctual lights and the emitters. One paired sample
@@ -1176,37 +1215,6 @@ bool handleVolumeScatter(VolumeMedium medium, float hitDistance, inout RayDesc r
   return false;
 }
 #endif  // GLTF_USE_VOLUME
-
-// Scatter-only: next-event estimation at the scatter point. Only meaningful when a
-// scatter event can actually happen, so gated on GLTF_USE_SCATTER.
-#if GLTF_USE_SCATTER
-float3 volumeScatterNEE(IRaytracer raytracer, VolumeMedium medium, float3 scatterPos, float3 wiBeforeScatter, float3 throughput, inout uint seed)
-{
-  DirectLight directLight;
-  sampleLights(scatterPos, /*normal=*/wiBeforeScatter, wiBeforeScatter, seed, directLight, /*isVolumeSample=*/true);
-
-  // pdf 0 is a failed sample; a punctual light is DIRAC (negative) and must go through, since no
-  // phase-sampled ray can reach it. Skip lights that give nothing here (a spot whose cone misses
-  // this point) before paying for the shadow ray.
-  if(directLight.pdf == 0.0F || all(directLight.radianceOverPdf == 0.0F))
-    return float3(0.0F);
-
-  float cosTheta = dot(wiBeforeScatter, directLight.direction);
-  float phasePdf = bsdf::henyeyGreensteinPdf(cosTheta, float(medium.scatterAnisotropy));
-
-  float misWeight = (directLight.pdf == DIRAC) ? 1.0F : directLight.pdf / (directLight.pdf + phasePdf);
-
-  RayDesc shadowRay;
-  shadowRay.Origin    = scatterPos;
-  shadowRay.Direction = directLight.direction;
-  shadowRay.TMin      = 0.0F;
-  shadowRay.TMax      = directLight.distance;
-  float3 shadowFactor = raytracer.TraceShadow(shadowRay, seed, /*initialInside=*/true, volumeExtinction(medium));
-
-  return throughput * directLight.radianceOverPdf * misWeight * phasePdf * shadowFactor;
-}
-#endif  // GLTF_USE_SCATTER
-
 
 //-----------------------------------------------------------------------
 // DLSS guide buffers
@@ -1496,17 +1504,17 @@ enum PathStepResult
 // primary-miss backplate path).
 struct PathTracerState
 {
-  float3  radiance      = float3(0.0F, 0.0F, 0.0F);
-  float3  throughput    = float3(1.0F, 1.0F, 1.0F);
-  float3  firstHitPos   = float3(1e34f);  // matches SampleResult::hitPosition sentinel
-  float   lastSamplePdf = DIRAC;
-  float2  maxRoughness  = float2(0.0);
-  bool    solid         = true;
-  bool    firstHitHazed = true;  // false when the camera ray landed on the shadow catcher
-  bool    catcherHit    = false;  // the camera ray landed on the shadow catcher (USE_SHADOW_CATCHER)
+  float3  radiance       = float3(0.0F, 0.0F, 0.0F);
+  float3  throughput     = float3(1.0F, 1.0F, 1.0F);
+  float3  firstHitPos    = float3(1e34f);  // matches SampleResult::hitPosition sentinel
+  float   lastSamplePdf  = DIRAC;
+  float2  maxRoughness   = float2(0.0);
+  bool    solid          = true;
+  bool    firstHitHazed  = true;   // false when the camera ray landed on the shadow catcher
+  bool    catcherHit     = false;  // the camera ray landed on the shadow catcher (USE_SHADOW_CATCHER)
   bool    catcherMuteEnv = false;  // this segment is the catcher's reflection: it may show the scene, not the backdrop
-  RayCone cone          = {0.0F, pushConst.pixelAngle};
-  int     surfaceDepth  = 0;
+  RayCone cone           = {0.0F, pushConst.pixelAngle};
+  int     surfaceDepth   = 0;
 #if GLTF_USE_TRANSMISSION || GLTF_USE_VOLUME
   bool isInside = false;
 #endif
@@ -1538,6 +1546,12 @@ struct BounceScratch
 {
   bool   nextEventValid = false;
   float3 contribution   = float3(0.0F);
+#if GLTF_USE_CLEARCOAT
+  EmitterPoint emitter;
+  float3       emitterOutgoing;
+  float        emitterPdf;
+  float3       bsdfWeight;
+#endif
   // Keep shadow rays full precision: half packing erases the self-intersection offset.
   float3 shadowRayPos        = float3(0.0F);
   float3 shadowRayDir        = float3(0.0F);
@@ -1548,6 +1562,61 @@ struct BounceScratch
   bool shadowBlockCasters = false;  // The light sample is a covered receiver's: casters are opaque to it
 #endif
 };
+
+// Ray queries defer visibility to the surface shadow call site. The ray tracing
+// pipeline keeps its original trace and multiplication order across the continuation.
+#if GLTF_USE_SCATTER
+float3 volumeScatterNEE(IRaytracer          raytracer,
+                        VolumeMedium        medium,
+                        float3              scatterPos,
+                        float3              wiBeforeScatter,
+                        float3              throughput,
+                        inout uint          seed,
+                        inout BounceScratch bounce)
+{
+  DirectLight directLight;
+  sampleLights(scatterPos, /*normal=*/wiBeforeScatter, wiBeforeScatter, seed, directLight, /*isVolumeSample=*/true);
+
+  // pdf 0 is a failed sample; a punctual light is DIRAC (negative) and must go through, since no
+  // phase-sampled ray can reach it. Skip lights that give nothing here (a spot whose cone misses
+  // this point) before paying for the shadow ray.
+  if(directLight.pdf == 0.0F || all(directLight.radianceOverPdf == 0.0F))
+    return float3(0.0F);
+
+  float cosTheta = dot(wiBeforeScatter, directLight.direction);
+  float phasePdf = bsdf::henyeyGreensteinPdf(cosTheta, float(medium.scatterAnisotropy));
+
+  float misWeight = (directLight.pdf == DIRAC) ? 1.0F : directLight.pdf / (directLight.pdf + phasePdf);
+
+  if(raytracer is TraditionalRaytracer)
+  {
+    RayDesc shadowRay;
+    shadowRay.Origin    = scatterPos;
+    shadowRay.Direction = directLight.direction;
+    shadowRay.TMin      = 0.0F;
+    shadowRay.TMax      = directLight.distance;
+    float3 shadowFactor = raytracer.TraceShadow(shadowRay, seed, /*initialInside=*/true, volumeExtinction(medium));
+
+    return throughput * directLight.radianceOverPdf * misWeight * phasePdf * shadowFactor;
+  }
+
+  bounce.nextEventValid      = true;
+  bounce.contribution        = throughput * directLight.radianceOverPdf * misWeight * phasePdf;
+  bounce.shadowRayPos        = scatterPos;
+  bounce.shadowRayDir        = directLight.direction;
+  bounce.shadowRayDist       = directLight.distance;
+  bounce.shadowRayInside     = true;
+  bounce.shadowRayExtinction = volumeExtinction(medium);
+#if GLTF_USE_CLEARCOAT
+  bounce.emitter.index = -1;  // sampleLights already evaluated emission for this scatter
+  bounce.bsdfWeight    = float3(1.0F);
+#endif
+#if USE_CAUSTICS
+  bounce.shadowBlockCasters = false;
+#endif
+  return float3(0.0F);
+}
+#endif  // GLTF_USE_SCATTER
 
 // Safe accessor for pt.isInside. The field only exists when GLTF_USE_TRANSMISSION or
 // GLTF_USE_VOLUME is compiled in (without those, a ray can never enter a medium so the
@@ -1562,20 +1631,16 @@ bool ptIsInside(PathTracerState pt)
 #endif
 }
 
-// Handles the in-volume segment before normal surface shading:
-// - Always applies segment transmittance when GLTF_USE_VOLUME is enabled.
-// - Handles scatter-only follow-up (cone advance, NEE, RR) when a real scatter happens.
-// Returns eSurfaceHit when the ray reaches the surface (not in a medium, or no scatter event), eVolumeContinue after a
-// scatter, and eBreak when Russian roulette ends a scattering path.
-PathStepResult processVolumeSegment(IRaytracer raytracer, float hitDistance, inout RayDesc ray, inout PathTracerState pt, inout uint seed)
+// Apply the medium once per segment. A scatter advances the ray and cone, then
+// pathTrace handles direct lighting and roulette without consuming a surface bounce.
+PathStepResult processVolumeSegment(float hitDistance, inout RayDesc ray, inout PathTracerState pt, inout uint seed)
 {
 #if GLTF_USE_VOLUME
   if(pt.isInside && hasVolumeMedium(pt.volumeMedium))
   {
 #if GLTF_USE_SCATTER
     // handleVolumeScatter may rotate/translate the ray during a true scatter event.
-    // Keep the pre-scatter ray state for HG cosine evaluation and cone travel update.
-    const float3 wiBeforeScatter     = ray.Direction;
+    // Keep the origin for the cone travel update.
     const float3 originBeforeScatter = ray.Origin;
 #endif
 
@@ -1586,15 +1651,6 @@ PathStepResult processVolumeSegment(IRaytracer raytracer, float hitDistance, ino
 
       // Scatter events translate the cone through the medium segment (no slant correction).
       pt.cone.width += pt.cone.spreadAngle * length(ray.Origin - originBeforeScatter);
-      pt.radiance += volumeScatterNEE(raytracer, pt.volumeMedium, ray.Origin, wiBeforeScatter, pt.throughput, seed);
-
-      if(pt.scatterBounces >= VOLUME_FREE_BUDGET)
-      {
-        float rrPcont = min(max(pt.throughput.x, max(pt.throughput.y, pt.throughput.z)) + RR_PCONT_FLOOR, RR_PCONT_CAP_VOLUME);
-        if(rand(seed) >= rrPcont)
-          return PathStepResult.eBreak;
-        pt.throughput /= rrPcont;
-      }
       return PathStepResult.eVolumeContinue;  // skips surface-depth increment in the main loop
 #endif                                        // GLTF_USE_SCATTER
     }
@@ -1623,8 +1679,7 @@ bool tryPrimaryMissBackplate(RayDesc ray, SceneFrameInfo* frameInfo, inout PathT
   // authored sky evaluated analytically (sampling the baked lat-long would show a sky with no sun
   // in it -- see sky_background.h.slang) and a blurred HDR. evalCameraBackground computes all
   // three; the test here only decides whether the path can end now, before the MIS-weighted miss.
-  if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseSolidBackground)
-     || hasAuthoredSkyBackground(frameInfo->envSkyType)
+  if(hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseSolidBackground) || hasAuthoredSkyBackground(frameInfo->envSkyType)
      || (hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseHdrEnvironment) && frameInfo->envBlur > 0))
   {
     pt.radiance = evalCameraBackground(ray.Direction, frameInfo);

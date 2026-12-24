@@ -481,7 +481,8 @@ The price is a small bias: such a reflection is blurrier than it should be. (The
 
 ### 8.3 Emission: a glowing surface
 
-If the material glows (`mat.core.emissive` is not zero), the code adds `throughput × emission`.
+If the material glows, the code adds `throughput × emission` after attenuating the emission by any
+clearcoat along the outgoing direction. Direct light samples and photons use the same coat rule.
 As for the sky, a glowing triangle is also a light that `sampleLights` can pick, so the glow gets an
 MIS share from `computeEmitterHitMisWeight`. On the camera ray (`DIRAC`) the share is 1. The weight
 uses the emission factor, not the texture-modulated value, because the light sampler picks triangles
@@ -490,7 +491,8 @@ by the factor alone.
 ### 8.4 Unlit materials
 
 `KHR_materials_unlit` ignores light. After any emission, the code adds `mat.core.baseColor` to the
-radiance, not multiplied by the throughput, and ends the path (`eBreak`).
+radiance weighted by the path throughput, then ends the path (`eBreak`). This keeps a reflected or
+transmitted unlit surface subject to the tint and attenuation along the way.
 
 > **In the code:** `evaluateMaterial`, `bsdf::Material`, `computeEmitterHitMisWeight`.
 
@@ -567,7 +569,8 @@ says so): many emissive triangles must not dilute the sampling of punctual light
 |---|---|
 | `direction` | From the hit toward the light. |
 | `distance` | How far the light is. |
-| `radianceOverPdf` | The light's strength, divided by the chance of picking it. |
+| `radianceOverPdf` | The light's strength divided by the chance of picking it, or 1 while emission is deferred. |
+| `emitter` | Triangle index and barycentrics for deferred emission. A negative index means the weight is complete. |
 | `pdf` | The pdf of this direction, for MIS (or `DIRAC`). |
 
 It does **not** trace the shadow ray. It only chooses the light.
@@ -692,9 +695,8 @@ caller wants the pdf of the whole sampler.
 A smooth-mirror material (`bsdf::isMirror`) skips this step for area lights and the environment; the
 reason is in [10.3](#103-is-it-worth-asking-nexteventvalid).
 
-The path then stores what this light **would** add, `bounce.contribution = throughput ×
-directLight.radianceOverPdf × mis.value`. It does not add it yet: the shadow ray is not traced, and
-the light may be blocked.
+The light contributes `throughput × (radiance / pdf) × mis.value`, weighted by the shadow ray's
+transmission. The path can compute the BSDF and MIS terms before it knows the emitted radiance.
 
 ### 12.1 A worked example: the core material
 
@@ -886,13 +888,12 @@ traces the shadow ray, and the next loop turn traces the bounce ray. So the boun
 shadow trace. The reason, from a code comment: the actual test and its contribution are delayed to keep the
 per-bounce state small.
 
-The two functions share data through **`BounceScratch`** (`bounce` in the code): the shadow ray's
-origin, direction and length, and **`contribution`**, one color. The bounce computes `contribution`
-while it has the material and view, and keeps only that. `pathTrace` then does:
-
-> `radiance += contribution × shadowFactor`
-
-where `shadowFactor` is what `TraceShadow` returns.
+**`BounceScratch`** carries the shadow ray and its contribution. In shaders with clearcoat, surface
+lighting keeps the BSDF weight separate and waits until the shadow ray returns to shade a sampled
+mesh light. This keeps the emitter's shading frame out of the receiver's BSDF evaluation. A fully
+blocked sample skips that work. For a visible sample, `emittedRadiance` uses the saved triangle,
+barycentrics and original outgoing direction, before the shadow ray was re-aimed. The path divides
+by the original light pdf and applies the BSDF weight and shadow transmission in the usual order.
 
 > **In the code:** `safeOffsetRay`, `BounceScratch` (`shaders/pathtrace_functions.h.slang`);
 > `shadowPos` (`shaders/get_hit.h.slang`); `pt.isInside` and "Finding the shadow ray position and
@@ -909,6 +910,11 @@ Inside a glass block or a cloud of fog, the space between surfaces is filled wit
 The path knows it is inside an object through `pt.isInside`. The flag is toggled each time the bounce
 transmits through a solid surface ([chapter 14](#141-the-next-origin-step-off-the-surface)). On
 entering, the material's medium (`KHR_materials_volume`) becomes the path's `pt.volumeMedium`.
+
+For an uncoated, fully transmitting dielectric fog with the same index as air, the boundary
+itself reflects no light, even at grazing angles. Both surface and shadow rays use
+`isIndexMatchedVolume` for this decision. Crossing the boundary still changes which segments
+absorb and scatter light. See [the exact conditions](khronos_pbr_implementation.md#46-khr_materials_volume).
 
 The camera can start inside a medium (under water, say). Before rendering, `probeCameraMedium` follows
 the center ray: if the first transmissive, thick surface it meets is seen from behind, the camera is
@@ -935,6 +941,12 @@ A medium can also **scatter** light (`KHR_materials_scatter`): the ray hits a pa
 
 ### 15.4 Where it happens in the code: `processVolumeSegment`
 
+For a secondary ray inside a medium, the distance to the next mesh is enough to sample free flight.
+If the ray scatters first, it can skip reconstructing the hit and evaluating the full material.
+The path roughness clamp still includes that boundary. The shortcut therefore requires a metallic-roughness
+material with constant isotropic roughness. Camera hits, pending specular guides, visualization and
+scenes with the infinite plane use the original order. Each segment is processed once.
+
 After the hit is found, `pathTraceOneBounce` calls `processVolumeSegment` with the distance to the hit:
 
 1. Not inside a medium: nothing happens, and the bounce goes on as a normal surface hit.
@@ -943,8 +955,11 @@ After the hit is found, `pathTraceOneBounce` calls `processVolumeSegment` with t
    - Distance **beyond** the hit: the ray reaches the surface, and the throughput is multiplied by the
      transmittance divided by the chance of getting there.
    - Distance **before** the hit: the ray scatters there. It takes a new direction from the medium's
-     **phase function**, asks a light from that point (`volumeScatterNEE`), and the loop traces the
-     new ray without counting a surface bounce. The light's shadow ray is dimmed by the medium.
+     **phase function** and samples a light at the scatter point (`volumeScatterNEE`). The
+     shadow ray starts there, inside the medium. Ray query stores the phase-weighted contribution
+     and extinction in `BounceScratch` so surface and volume samples can share one shadow trace.
+     The ray tracing pipeline traces the shadow immediately. Both apply volume roulette after
+     direct lighting and continue without consuming a surface bounce.
 3. Absorption only: no random event, just multiply by the transmittance. This tints plain colored glass.
 
 A scatter is not a surface bounce, so `maxDepth` does not limit it. After `VOLUME_FREE_BUDGET` scatters,

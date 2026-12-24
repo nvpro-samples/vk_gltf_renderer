@@ -48,6 +48,11 @@ render nodes, BLAS and TLAS), and saving. Section numbers point at the details.
 resources appended once per load (blue); the placer only makes nodes or instance sets. The
 green/orange split decides the load cost: an instance set makes no node at all.
 
+Image search directories are registered once per distinct folder. Image sharing, extension
+fallbacks, and GPU path resolution use the silent `detail::findImageFile` probe in
+`gltf_scene_loading.hpp`; speculative misses must not print the entire search list. Missing
+images are reported by the texture loader and receive the usual placeholder.
+
 ```mermaid
 flowchart TD
     A["Scene::load<br/>root .gltf"] --> B["resolveExternalAssets<br/>each node with externalAsset"]

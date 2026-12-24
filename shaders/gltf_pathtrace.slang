@@ -141,19 +141,19 @@ float3 evalPhysicalSkyBackground(float3 worldDir, SceneFrameInfo* frameInfo)
 // The infinite plane: its material, and the shadow catcher. Returns eSurfaceHit when the plane is
 // shaded as a surface like any other (mat is its material), anything else ends the bounce here.
 //-----------------------------------------------------------------------
-PathStepResult shadeInfinitePlane(IRaytracer          raytracer,
-                                  HitState            hit,
-                                  HitPayload          payload,
-                                  float               worldFoot,
-                                  bool                firstRay,
-                                  inout RayDesc       ray,
+PathStepResult shadeInfinitePlane(IRaytracer            raytracer,
+                                  HitState              hit,
+                                  HitPayload            payload,
+                                  float                 worldFoot,
+                                  bool                  firstRay,
+                                  inout RayDesc         ray,
                                   inout PathTracerState pt,
-                                  inout uint          seed,
-                                  out bsdf::Material  mat)
+                                  inout uint            seed,
+                                  out bsdf::Material mat)
 {
   SceneFrameInfo* frameInfo = pushConst.frameInfo;
-  mat = bsdf::makeMaterial(frameInfo->infinitePlaneBaseColor, frameInfo->infinitePlaneMetallic,
-                           frameInfo->infinitePlaneRoughness, hit.nrm);
+  mat                       = bsdf::makeMaterial(frameInfo->infinitePlaneBaseColor, frameInfo->infinitePlaneMetallic,
+                                                 frameInfo->infinitePlaneRoughness, hit.nrm);
 
   // Shadow catcher: an invisible ground that shows only what the scene does to the light it
   // receives. Both tests agree -- the host specializes the pipeline from the same setting -- and
@@ -164,7 +164,7 @@ PathStepResult shadeInfinitePlane(IRaytracer          raytracer,
 
   // The medium in front of the plane, as for a mesh: the ray may scatter before
   // it reaches the catcher, and the catcher's shadow ray starts in that medium.
-  PathStepResult volumeStep = processVolumeSegment(raytracer, payload.hitT, ray, pt, seed);
+  PathStepResult volumeStep = processVolumeSegment(payload.hitT, ray, pt, seed);
   if(volumeStep != PathStepResult.eSurfaceHit)
     return volumeStep;
   float3 shadowExtinction = float3(0.0F);
@@ -196,7 +196,7 @@ PathStepResult shadeInfinitePlane(IRaytracer          raytracer,
                      bsdf::lookupAlbedos(mat, -ray.Direction, texturesHdr[HDR_LUT_INDEX], texturesHdr[HDR_SHEEN_INDEX]));
   if(!(reflView.selGgx > 0.0f))
     return PathStepResult.eBreak;
-  const bsdf::LutAlbedoTable reflTable = {texturesHdr[HDR_LUT_INDEX]};
+  const bsdf::LutAlbedoTable reflTable = { texturesHdr[HDR_LUT_INDEX] };
   const bsdf::SampleResult   reflSample =
       bsdf::sampleLobe(mat, reflView, float3(rand(seed), rand(seed), rand(seed)), bsdf::kLobeGgx, reflTable);
   if(reflSample.event == bsdf::kEventNone)
@@ -217,8 +217,8 @@ PathStepResult shadeInfinitePlane(IRaytracer          raytracer,
   pt.throughput *= reflWeight / reflContinue;
 
   pt.maxRoughness = max(mat.core.alpha, pt.maxRoughness);
-  ray.Origin      = safeOffsetRay(hit.pos, dot(reflSample.L, hit.geonrm) > 0 ? hit.geonrm : -hit.geonrm, hit.offsetDistance);
-  ray.Direction   = reflSample.L;
+  ray.Origin = safeOffsetRay(hit.pos, dot(reflSample.L, hit.geonrm) > 0 ? hit.geonrm : -hit.geonrm, hit.offsetDistance);
+  ray.Direction = reflSample.L;
   // The catcher samples no light of its own (its next-event estimate feeds the ratio, not the
   // radiance), so no light technique shares the weight of what this ray finds: it takes all of it.
   pt.lastSamplePdf = DIRAC;
@@ -283,7 +283,7 @@ void captureFirstHit(HitState              hit,
       DlssGlassPsr psr   = dlssTraceClearGlass(mat, hit, ray.Direction, ptIsInside(pt));
       float        ndotv = saturate(dot(mat.core.frame.N, -ray.Direction));
       float fresnel = bsdf::schlick(bsdf::dielectricF0((mat.eta.y > 0.0f) ? (mat.eta.y / mat.eta.x) : 1.5f), 1.0f, ndotv);
-      guideAlbedo   = dlssEnforceMinAlbedo(lerp(psr.albedo, mat.core.baseColor.xyz, fresnel), specularAlbedo);
+      guideAlbedo = dlssEnforceMinAlbedo(lerp(psr.albedo, mat.core.baseColor.xyz, fresnel), specularAlbedo);
       if(psr.valid)
       {
         guideNormal        = psr.normal;
@@ -343,7 +343,8 @@ bool applyDebugVisualization(inout bsdf::Material  mat,
     isolateHit.materialIndex = hitInfinitePlane ? -1 : materialIndex;
     isolateHit.tc            = hit.uv;
     isolateHit.texGrad       = worldFoot * hit.texelDensity * pushConst.texGradScale;
-    vizResult = applyTextureIsolate(allImages, allSamplers, pushConst.gltfScene->textureInfos, isolateHit, frameInfo->isolate, vizColor);
+    vizResult = applyTextureIsolate(allImages, allSamplers, pushConst.gltfScene->textureInfos, isolateHit,
+                                    frameInfo->isolate, vizColor);
   }
   if(vizResult == VisualizationResult::eColorOverride && firstRay)
   {
@@ -374,6 +375,34 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
 
     // Trace the ray through the scene
     raytracer.Trace(ray, payload, seed);
+
+    bool segmentProcessed = false;
+#if GLTF_USE_SCATTER && !USE_VISUALIZE
+    // A secondary ray can scatter before reaching the mesh. Keep first-hit captures,
+    // the ground plane and any pending guide hit on the normal shading path.
+    if(pt.surfaceDepth > 0 && pt.isInside && payload.hitT != INFINITE
+#if USE_DLSS_SHADER
+       && !pt.guide.captureSpecularHit
+#endif
+       && !hasFlag(frameInfo->flags, SceneFrameInfoFlags::eSceneUseInfinitePlane))
+    {
+      const int          id = max(0, pushConst.gltfScene->renderNodes[payload.rnodeID].materialID);
+      GltfShadeMaterial* m  = &pushConst.gltfScene->materials[id];
+      // The path roughness clamp includes the boundary even when the ray scatters.
+      // Only skip shading if its exact alpha is available without a texture lookup.
+      if(hasConstantIsotropicRoughness(m))
+      {
+        segmentProcessed          = true;
+        const PathStepResult step = processVolumeSegment(payload.hitT, ray, pt, seed);
+        if(step != PathStepResult.eSurfaceHit)
+        {
+          pt.maxRoughness   = max(pt.maxRoughness, metallicRoughnessAlpha(m->pbrRoughnessFactor));
+          pt.catcherMuteEnv = false;
+          return step;
+        }
+      }
+    }
+#endif
 
     // Getting the scene information
     GltfRenderNode*      renderNodes     = pushConst.gltfScene->renderNodes;
@@ -590,9 +619,12 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     //-----------------------------------------------------------------------
     // Before anything the surface gives: the ray may scatter on its way and never reach it, and what
     // does reach it -- its emission included -- comes through the medium's transmittance.
-    PathStepResult volumeStep = processVolumeSegment(raytracer, payload.hitT, ray, pt, seed);
-    if(volumeStep != PathStepResult.eSurfaceHit)
-      return volumeStep;  // Skip the surface bounce if the ray is still in the volume (ray is scattered)
+    if(!segmentProcessed)
+    {
+      PathStepResult volumeStep = processVolumeSegment(payload.hitT, ray, pt, seed);
+      if(volumeStep != PathStepResult.eSurfaceHit)
+        return volumeStep;
+    }
 
     //-----------------------------------------------------------------------
     // Adding emissive
@@ -616,7 +648,11 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
         emissiveMis = computeEmitterHitMisWeight(pt.lastSamplePdf, materials[materialIndex].emissiveFactor, hit.geonrm,
                                                  ray.Direction, payload.hitT);
       }
-      pt.radiance += emissiveMis * mat.core.emissive * pt.throughput;
+      float3 emission = mat.core.emissive;
+#if GLTF_USE_CLEARCOAT
+      emission *= 1.0 - bsdf::coatShare(mat, mat.core.frame.toLocal(-ray.Direction));
+#endif
+      pt.radiance += emissiveMis * emission * pt.throughput;
     }
 
     //-----------------------------------------------------------------------
@@ -625,7 +661,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
 #if GLTF_USE_UNLIT
     if(materialIndex >= 0 && materials[materialIndex].unlit > 0)
     {
-      pt.radiance += mat.core.baseColor;
+      pt.radiance += pt.throughput * mat.core.baseColor;
       return PathStepResult.eBreak;
     }
 #endif
@@ -675,7 +711,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     const bsdf::View bsdfView =
         bsdf::makeView(mat, -ray.Direction,
                        bsdf::lookupAlbedos(mat, -ray.Direction, texturesHdr[HDR_LUT_INDEX], texturesHdr[HDR_SHEEN_INDEX]));
-    const bsdf::LutAlbedoTable albedoTable = {texturesHdr[HDR_LUT_INDEX]};  // the diffuse reads the GGX table at the light too
+    const bsdf::LutAlbedoTable albedoTable = { texturesHdr[HDR_LUT_INDEX] };  // the diffuse reads the GGX table at the light too
 #endif
 
     // A surface that transmits light, diffusely or through the specular BTDF, is lit from both sides: the BSDF sample can reach
@@ -684,7 +720,7 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
 
     DirectLight directLight;
     sampleLights(hit.pos, mat.core.frame.N, ray.Direction, seed, directLight, /*isVolumeSample=*/false,
-                 /*lightsFromBothSides=*/transmissive);
+                 /*lightsFromBothSides=*/transmissive, /*deferEmission=*/true);
 
     // This checks if the light could contribute, but doesn't send a next event estimation (NEE) shadow ray yet.
     // The actual test and contribution are delayed to minimize per-bounce state.
@@ -723,7 +759,13 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
       {
         // sample weight (MIS is already in the evaluation)
         const float3 w = pt.throughput * directLight.radianceOverPdf;
+#if GLTF_USE_CLEARCOAT
+        // Keep the original product order even when the light is shaded after visibility.
+        bounce.contribution = w;
+        bounce.bsdfWeight   = evalData.value;
+#else
         bounce.contribution += w * evalData.value;
+#endif
       }
       else
       {
@@ -823,6 +865,11 @@ PathStepResult pathTraceOneBounce(IRaytracer raytracer, inout RayDesc ray, inout
     //-----------------------------------------------------------------------
     if(bounce.nextEventValid)
     {
+#if GLTF_USE_CLEARCOAT
+      bounce.emitter         = directLight.emitter;
+      bounce.emitterOutgoing = -directLight.direction;  // before re-aiming the offset shadow ray
+      bounce.emitterPdf      = directLight.pdf;
+#endif
       bool   shadowSideForward = dot(directLight.direction, hit.nrm) > 0.0F;
       float3 shadowOffsetDir   = shadowSideForward ? hit.geonrm : -hit.geonrm;
       float3 shadowOffsetBase  = shadowSideForward ? hit.shadowPos : hit.pos;
@@ -878,17 +925,22 @@ SampleResult pathTrace(IRaytracer raytracer, RayDesc ray, inout uint seed)
     //-----------------------------------------------------------------------
     // Tracing the ray and finding the radiance, the throughput and the next event valid flag
     //-----------------------------------------------------------------------
+#if GLTF_USE_SCATTER
+    const float3 wiBeforeScatter = ray.Direction;
+#endif
     BounceScratch  bounce = {};
     PathStepResult step   = pathTraceOneBounce(raytracer, ray, seed, pt, bounce);
     if(step == PathStepResult.eBreak)
       break;
+#if GLTF_USE_SCATTER
     if(step == PathStepResult.eVolumeContinue)
-      continue;
+      pt.radiance += volumeScatterNEE(raytracer, pt.volumeMedium, ray.Origin, wiBeforeScatter, pt.throughput, seed, bounce);
+#endif
     // eBounceDone falls through: `bounce` was never filled, so no shadow ray is traced, and the
     // segment still costs a bounce and faces Russian roulette like any other.
 
     //-----------------------------------------------------------------------
-    // Tracing the shadow ray
+    // Ray queries share this shadow trace between surfaces and volume scatters.
     //-----------------------------------------------------------------------
     if(bounce.nextEventValid)
     {
@@ -903,12 +955,35 @@ SampleResult pathTrace(IRaytracer raytracer, RayDesc ray, inout uint seed)
 #else
       float3 shadowFactor = raytracer.TraceShadow(shadowRay, seed, bounce.shadowRayInside, bounce.shadowRayExtinction);
 #endif
+#if GLTF_USE_CLEARCOAT
+      if(bounce.emitter.index >= 0 && any(shadowFactor > 0.0F))
+      {
+        const EmissiveTriangle et = pushConst.gltfScene.emissiveTriangles[bounce.emitter.index];
+        const float2           uv = bounce.emitter.bary;
+        bounce.contribution *= emittedRadiance(et, uv.x, uv.y, bounce.emitterOutgoing) / bounce.emitterPdf;
+      }
+      bounce.contribution *= bounce.bsdfWeight;
+#endif
       pt.radiance += bounce.contribution * shadowFactor;
     }
 
     //-----------------------------------------------------------------------
-    // Russian Roulette
+    // Russian roulette. Scattering uses its own budget and consumes no surface bounce.
     //-----------------------------------------------------------------------
+    if(step == PathStepResult.eVolumeContinue)
+    {
+#if GLTF_USE_SCATTER
+      if(pt.scatterBounces >= VOLUME_FREE_BUDGET)
+      {
+        float rrPcont = min(max(pt.throughput.x, max(pt.throughput.y, pt.throughput.z)) + RR_PCONT_FLOOR, RR_PCONT_CAP_VOLUME);
+        if(rand(seed) >= rrPcont)
+          break;
+        pt.throughput /= rrPcont;
+      }
+#endif
+      continue;
+    }
+
     if(pt.surfaceDepth >= RR_MIN_DEPTH)
     {
       float rrPcont = min(max(pt.throughput.x, max(pt.throughput.y, pt.throughput.z)) + RR_PCONT_FLOOR, RR_PCONT_CAP);
@@ -1121,12 +1196,11 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
   // them: a first sample outside the loop and the others inside would inline the path tracer twice.
   // Nothing accumulated yet (the first frame, or the first after DLSS's frame 0): replace the value
   // in the buffer, never weigh it by 0, which an infinite value would turn into NaN
-  const bool replaceAccum =
-      firstFrame || pushConst.totalSamples == 0 || hasFlag(pushConst.flags, PathtracerFlags::ePtUseDlss);
+  const bool replaceAccum = firstFrame || pushConst.totalSamples == 0 || hasFlag(pushConst.flags, PathtracerFlags::ePtUseDlss);
 
   // Shadow catcher: the samples of this frame add to the pixel's sums as they are traced, so the
   // pixel has to be named, and its sums cleared, before the first of them.
-  const bool hasCatcher = (USE_SHADOW_CATCHER != 0) && pushConst.shadowCatcher != nullptr;
+  const bool hasCatcher           = (USE_SHADOW_CATCHER != 0) && pushConst.shadowCatcher != nullptr;
   float      catcherSamplesBefore = 0.0f;  // to tell this frame's catcher samples from the earlier ones
   if(hasCatcher)
   {
@@ -1144,15 +1218,15 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
   }
 
   float3       catcherDirection = float3(0.0f);  // of the last sample that landed on the catcher
-  SampleResult sampleResult      = {};
+  SampleResult sampleResult     = {};
   for(int s = 0; s < max(pushConst.numSamples, 1); s++)
   {
     if(s > 0)
       subpixelJitter = gaussianSubpixelJitter(seed);  // the same pixel filter as the first sample
     float3 sampleDirection;
-    sampleResult = samplePixel(raytracer, sampleDirection, seed, samplePos, subpixelJitter, imageSize,
-                               pushConst.frameInfo->projInv, pushConst.frameInfo->viewInv, pushConst.focalDistance,
-                               pushConst.aperture);
+    sampleResult =
+        samplePixel(raytracer, sampleDirection, seed, samplePos, subpixelJitter, imageSize, pushConst.frameInfo->projInv,
+                    pushConst.frameInfo->viewInv, pushConst.focalDistance, pushConst.aperture);
     pixelColor += sampleResult.radiance;
     // The background behind the catcher is evaluated once a frame rather than once a sample: the
     // sums already count the samples, and the subpixel jitter moves this direction from frame to
@@ -1229,7 +1303,7 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
     // What the camera sees behind the catcher, weighted by the catcher samples this frame, so the
     // sum stays in step with the two the path wrote. One evaluation a frame instead of one a
     // sample: on the path it cost as much again as the sums themselves.
-    const float catcherSamplesNow   = px.visible.w - catcherSamplesBefore;
+    const float catcherSamplesNow    = px.visible.w - catcherSamplesBefore;
     float3      catcherBackgroundNow = float3(0.0f);
     if(catcherSamplesNow > 0.0f)
     {
@@ -1256,8 +1330,8 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
     // Compose: everything the paths saw, plus the background scaled by what the scene took from
     // the ground in front of it. Coverage averages like the background, so an edge where the
     // catcher meets an object blends without a separate weight.
-    const float3 ratio    = shadowCatcherRatio(px.visible.rgb, px.reference.rgb);
-    const float  coverage = (px.background.w > 0.0f) ? px.visible.w / px.background.w : 0.0f;
+    const float3 ratio         = shadowCatcherRatio(px.visible.rgb, px.reference.rgb);
+    const float  coverage      = (px.background.w > 0.0f) ? px.visible.w / px.background.w : 0.0f;
     const float3 avgBackground = (px.visible.w > 0.0f) ? px.background.rgb / px.visible.w : float3(0.0f);
 
     // One alpha cannot carry a coloured shadow: for a transparent background the shadow is written
@@ -1273,7 +1347,7 @@ void processPixel(IRaytracer raytracer, float2 samplePos, float2 imageSize)
     // and mixed with an albedoSum that is this frame's. Under DLSS the two are the same thing,
     // since the sums are that frame's.
     const float frameCoverage = catcherSamplesNow / float(max(pushConst.numSamples, 1));
-    const float maxComp = max(catcherBackgroundNow.x, max(catcherBackgroundNow.y, catcherBackgroundNow.z));
+    const float maxComp       = max(catcherBackgroundNow.x, max(catcherBackgroundNow.y, catcherBackgroundNow.z));
     if(maxComp > 0.0f)
       catcherGuideAlbedo = saturate(catcherBackgroundNow / maxComp) * frameCoverage;
   }
@@ -1612,8 +1686,8 @@ void rahitShadow(inout ShadowPayload payload, in BuiltInTriangleIntersectionAttr
     const bool   wasInside     = isInside;
     const float3 wasExtinction = extinction;
     float        lengthScale   = 1.0F;
-    const float3 crossing = getShadowTransmission(renderNode, renderPrim, primitiveID, barycentrics, worldToObject,
-                                                  worldRayDir, isInside, extinction, lengthScale, blockCasters);
+    const float3 crossing      = getShadowTransmission(renderNode, renderPrim, primitiveID, barycentrics, worldToObject,
+                                                       worldRayDir, isInside, extinction, lengthScale, blockCasters);
     payload.totalTransmission *= shadowMediumTransmittance(wasInside, wasExtinction, segmentLength * lengthScale) * crossing;
     payload.isInside   = isInside;
     payload.extinction = extinction;

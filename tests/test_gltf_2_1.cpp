@@ -41,16 +41,30 @@
 #include "gltf_bounding_volumes.hpp"
 #include "gltf_image_loader.hpp"
 #include "gltf_scene.hpp"
+#include "gltf_scene_loading.hpp"
 #include "gltf_scene_animation.hpp"
 #include "gltf_scene_editor.hpp"
 #include "gltf_version.hpp"
 #include "undo_redo.hpp"
 #include "nvutils/file_operations.hpp"
+#include "nvutils/logger.hpp"
 #include "tinygltf_utils.hpp"
 
 namespace {
 
 const std::filesystem::path kFixtures = GLTF_2_1_FIXTURES_DIR;
+
+TEST(ImageSearch, MissingCandidatesDoNotLog)
+{
+  size_t                             messages = 0;
+  nvutils::Logger&                   logger   = nvutils::Logger::getInstance();
+  const nvutils::Logger::LogObserver observer =
+      logger.addLogObserver([&messages](nvutils::Logger::LogLevel, const std::string&) { ++messages; });
+  const std::filesystem::path found = nvvkgltf::detail::findImageFile("missing-texture.ktx2", {kFixtures / "absent"});
+  logger.removeLogObserver(observer);
+  EXPECT_TRUE(found.empty());
+  EXPECT_EQ(messages, 0u);
+}
 
 // A per-test scratch folder, removed on teardown.
 class Gltf21Test : public ::testing::Test
@@ -74,6 +88,35 @@ protected:
 
   std::filesystem::path m_tempDir{};
 };
+
+TEST_F(Gltf21Test, ImageSearchDeduplicatesFoldersAndPreservesFallbacks)
+{
+  std::filesystem::create_directories(m_tempDir / "meshes");
+  for(const char* name : {"a.gltf", "b.gltf"})
+    std::ofstream(m_tempDir / "meshes" / name) << R"({"asset":{"version":"2.0"},
+      "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{}],
+      "images":[{"uri":"missing.ktx2"},{"uri":"fallback.ktx2"}]})";
+  std::ofstream(m_tempDir / "meshes" / "fallback.png") << "path resolution only";
+  std::ofstream(m_tempDir / "owner.gltf") << R"({"asset":{"version":"2.1"},
+    "scene":0,"scenes":[{"nodes":[0,1]}],"nodes":[{"externalAsset":0},{"externalAsset":1}],
+    "files":[{"uri":"meshes/a.gltf","mimeType":"model/gltf+json"},
+             {"uri":"meshes/b.gltf","mimeType":"model/gltf+json"}],
+    "externalAssets":[{"file":0},{"file":1}]})";
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(m_tempDir / "owner.gltf"));
+  EXPECT_EQ(scene.getImageSearchPaths().size(), 2u);
+  size_t missing = 0, fallback = 0;
+  for(size_t i = 0; i < scene.getModel().images.size(); i++)
+  {
+    const tinygltf::Image& image = scene.getModel().images[i];
+    if(image.uri.ends_with("missing.ktx2"))
+      ++missing;
+    if(image.uri.ends_with("fallback.png"))
+      ++fallback;
+  }
+  EXPECT_EQ(missing, 2u);
+  EXPECT_EQ(fallback, 2u);
+}
 
 // Plain tinygltf load, without the Scene's external-asset resolution: what is actually on disk.
 tinygltf::Model readRaw(const std::filesystem::path& file)
@@ -2333,7 +2376,7 @@ TEST(Thumbnail, Encode_ScalesAndDecodes)
 }
 
 // Compact Scene keeps the image asset.thumbnail names, though no texture uses it, and the index follows the
-// renumbering: a capture appends an image nothing else references, so without this it is dropped as an orphan.
+// renumbering: the captured image is one nothing else references, so without this it is dropped as an orphan.
 TEST_F(Gltf21Test, Thumbnail_CompactKeepsTheCapturedImage)
 {
   nvvkgltf::Scene scene;
@@ -2341,8 +2384,10 @@ TEST_F(Gltf21Test, Thumbnail_CompactKeepsTheCapturedImage)
   tinygltf::Model& model = scene.getModel();
 
   // An orphan image first, then the capture: the thumbnail's index has to move down past what compaction drops.
-  model.images.emplace_back().name = "nothing_uses_me";
-  const std::vector<uint8_t> rgba  = gradient64x32();
+  tinygltf::Image orphan;
+  orphan.name = "nothing_uses_me";
+  scene.editor().insertImageAt(0, orphan);
+  const std::vector<uint8_t> rgba = gradient64x32();
   nvvkgltf::EncodedImage     encoded;
   ASSERT_TRUE(nvvkgltf::encodeThumbnail(rgba.data(), 64, 32, 32, nvvkgltf::ThumbnailFormat::ePng, encoded));
   tinygltf::Image image;
@@ -2350,7 +2395,7 @@ TEST_F(Gltf21Test, Thumbnail_CompactKeepsTheCapturedImage)
   image.mimeType = encoded.mimeType;
   image.image    = encoded.bytes;
   image.as_is    = true;
-  scene.editor().setThumbnail(std::move(image));
+  (void)scene.editor().setThumbnail(std::move(image));
   const int before = model.asset.thumbnail;
 
   ASSERT_TRUE(scene.compactModel());
@@ -2362,31 +2407,92 @@ TEST_F(Gltf21Test, Thumbnail_CompactKeepsTheCapturedImage)
   EXPECT_LT(after.asset.thumbnail, before) << "the orphan before it was dropped, so the index has to have moved";
 }
 
-// Deleting an image renumbers asset.thumbnail with the rest, and undo puts it back: after a capture the old
-// thumbnail (image `original`) is unused, and removing it moves the captured image down one.
+// Deleting an image renumbers asset.thumbnail with the rest, and undo puts it back: removing an image in front of
+// the captured one moves it down by one.
 TEST_F(Gltf21Test, Thumbnail_FollowsImageRemoval)
 {
   nvvkgltf::Scene scene;
   ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
   tinygltf::Model& model = scene.getModel();
-  const int        old   = model.asset.thumbnail;
-  ASSERT_GE(old, 0);
-  ASSERT_EQ(scene.editor().countTextureRefsToImage(old), 0);
+  ASSERT_GE(model.asset.thumbnail, 0);
 
   tinygltf::Image image;
   image.name = "captured";
-  scene.editor().setThumbnail(std::move(image));
+  (void)scene.editor().setThumbnail(std::move(image));
   const int captured = model.asset.thumbnail;
-  ASSERT_GT(captured, old);
 
-  const tinygltf::Image removed = model.images[old];
-  scene.editor().removeImageAt(old);
-  EXPECT_EQ(model.asset.thumbnail, captured - 1);
-  EXPECT_EQ(model.images[model.asset.thumbnail].name, "captured");
+  tinygltf::Image front;
+  front.name = "front";
+  scene.editor().insertImageAt(0, front);
+  EXPECT_EQ(model.asset.thumbnail, captured + 1);
 
-  scene.editor().insertImageAt(old, removed);
+  scene.editor().removeImageAt(0);
   EXPECT_EQ(model.asset.thumbnail, captured);
   EXPECT_EQ(model.images[model.asset.thumbnail].name, "captured");
+
+  scene.editor().insertImageAt(0, front);
+  EXPECT_EQ(model.asset.thumbnail, captured + 1);
+  EXPECT_EQ(model.images[model.asset.thumbnail].name, "captured");
+}
+
+// A re-capture overwrites the previous thumbnail's image, so the file never holds two; undo and redo swap the
+// bytes back and forth. When a texture uses the old thumbnail's image it has to stay, so the capture is appended.
+TEST_F(Gltf21Test, Thumbnail_RecaptureReplacesInPlace)
+{
+  nvvkgltf::Scene scene;
+  ASSERT_TRUE(scene.load(kFixtures / "core_properties.gltf"));
+  tinygltf::Model& model      = scene.getModel();
+  const size_t     imageCount = model.images.size();
+  const int        original   = model.asset.thumbnail;
+  ASSERT_GE(original, 0);
+  ASSERT_EQ(scene.editor().countTextureRefsToImage(original), 0);
+
+  const auto capture = [&](const char* name) {
+    tinygltf::Image image;
+    image.name  = name;
+    image.image = {1, 2, 3};
+    image.as_is = true;
+    return image;
+  };
+
+  const auto          first = scene.editor().setThumbnail(capture("first"));
+  SetThumbnailCommand firstCommand(scene, first);
+  const auto          second = scene.editor().setThumbnail(capture("second"));
+  SetThumbnailCommand secondCommand(scene, second);
+  EXPECT_EQ(model.images.size(), imageCount) << "two captures must not leave two images";
+  EXPECT_EQ(model.asset.thumbnail, original);
+  EXPECT_EQ(model.images[original].name, "second");
+
+  secondCommand.undo();
+  EXPECT_EQ(model.images[original].name, "first");
+  secondCommand.execute();
+  EXPECT_EQ(model.images[original].name, "second");
+  secondCommand.undo();
+  firstCommand.undo();
+  EXPECT_EQ(model.images.size(), imageCount);
+  EXPECT_NE(model.images[original].name, "first");
+
+  // A texture without a valid source falls back to image 0's GPU view, so image 0 is never replaced in place.
+  {
+    model.images.insert(model.images.begin(), tinygltf::Image{});  // (not via the editor: just puts the thumbnail at 0)
+    model.asset.thumbnail                = 0;
+    model.textures.emplace_back().source = -1;
+    const auto fallback                  = scene.editor().setThumbnail(capture("fallback"));
+    EXPECT_FALSE(fallback.replaced.has_value()) << "image 0 backs the texture that has no source";
+    model.textures.pop_back();
+    SetThumbnailCommand(scene, fallback).undo();
+    model.images.erase(model.images.begin());
+    model.asset.thumbnail = original;
+    ASSERT_EQ(model.images.size(), imageCount);
+  }
+
+  // A texture that uses the image keeps it: the capture is appended instead.
+  model.textures.emplace_back().source = original;
+  const auto kept                      = scene.editor().setThumbnail(capture("kept"));
+  EXPECT_EQ(kept.previous, original);
+  EXPECT_FALSE(kept.replaced.has_value());
+  EXPECT_EQ(model.images.size(), imageCount + 1);
+  EXPECT_EQ(model.asset.thumbnail, static_cast<int>(imageCount));
 }
 
 // A captured thumbnail replaces the one in the file, undo brings it back, and a save writes a valid
@@ -2408,22 +2514,26 @@ TEST_F(Gltf21Test, Thumbnail_CaptureUndoSave)
       nvvkgltf::EncodedImage encoded;
       ASSERT_TRUE(nvvkgltf::encodeThumbnail(rgba.data(), 64, 32, 32, format, encoded));
       tinygltf::Image image;
-      image.name                   = "thumbnail";
-      image.mimeType               = encoded.mimeType;
-      image.image                  = encoded.bytes;
-      image.as_is                  = true;
-      const int           previous = scene.editor().setThumbnail(std::move(image));
-      SetThumbnailCommand command(scene, previous);
-      EXPECT_EQ(previous, original);
-      EXPECT_EQ(model.images.size(), imageCount + 1);
-      EXPECT_EQ(model.asset.thumbnail, static_cast<int>(imageCount));
+      image.name                       = "thumbnail";
+      image.mimeType                   = encoded.mimeType;
+      image.image                      = encoded.bytes;
+      image.as_is                      = true;
+      const std::string   originalName = model.images[original].name;
+      const auto          edit         = scene.editor().setThumbnail(std::move(image));
+      SetThumbnailCommand command(scene, edit);
+      EXPECT_EQ(edit.previous, original);
+      EXPECT_EQ(model.images.size(), imageCount) << "the previous thumbnail's image is replaced, not kept";
+      EXPECT_EQ(model.asset.thumbnail, original);
+      EXPECT_EQ(model.images[original].name, "thumbnail");
 
       // Undo, redo
       command.undo();
       EXPECT_EQ(model.asset.thumbnail, original);
       EXPECT_EQ(model.images.size(), imageCount);
+      EXPECT_EQ(model.images[original].name, originalName);
       command.execute();
-      EXPECT_EQ(model.asset.thumbnail, static_cast<int>(imageCount));
+      EXPECT_EQ(model.asset.thumbnail, original);
+      EXPECT_EQ(model.images[original].name, "thumbnail");
 
       const std::filesystem::path saved = m_tempDir / name;
       ASSERT_TRUE(scene.save(saved));

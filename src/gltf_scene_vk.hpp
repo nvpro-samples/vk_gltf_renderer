@@ -133,6 +133,12 @@ public:
   // that would re-read every image from disk. The caller writes only the new descriptor slots afterwards.
   void syncTextureTail(VkCommandBuffer cmd, nvvk::CmdUploaderInterface& staging, nvvkgltf::Scene& scn);
 
+  // Reload one image whose bytes changed in place (DirtyFlags::thumbnailReplaced). Only for an image no texture uses
+  // (the asset.thumbnail), so no texture view or material refers to the old GPU image: it is deferred-freed, and the
+  // caller only has to drop UI descriptors that were keyed on its view. Image 0 also backs every texture without a
+  // valid source (pushDefaultTextureView), so SceneEditor::setThumbnail does not replace image 0 in that case.
+  void replaceImage(VkCommandBuffer cmd, nvvk::CmdUploaderInterface& staging, nvvkgltf::Scene& scn, size_t imageIndex);
+
   // In-place update of one sampler's wrap/filter (DirtyFlags::samplers): recreates only the VkSampler
   // at model.samplers[samplerIndex]'s slot via the sampler pool. Images and texture views are untouched;
   // the caller only needs to rewrite that one eSamplers descriptor slot afterwards.

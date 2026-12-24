@@ -1708,27 +1708,64 @@ int SceneEditor::importImageAsTexture(const std::filesystem::path& path, std::st
   return textureIndex;
 }
 
-int SceneEditor::setThumbnail(tinygltf::Image image)
+bool SceneEditor::anyTextureUsesDefaultImage() const
+{
+  const tinygltf::Model& model = m_scene.m_model;
+  for(const tinygltf::Texture& t : model.textures)
+  {
+    const int source = tinygltf::utils::getTextureImageIndex(t);
+    if(source < 0 || source >= static_cast<int>(model.images.size()))
+      return true;
+  }
+  return false;
+}
+
+bool SceneEditor::canReloadImageInPlace(int imageIndex) const
+{
+  return imageIndex >= 0 && imageIndex < static_cast<int>(m_scene.m_model.images.size())
+         && countTextureRefsToImage(imageIndex) == 0 && !(imageIndex == 0 && anyTextureUsesDefaultImage());
+}
+
+SceneEditor::ThumbnailEdit SceneEditor::setThumbnail(tinygltf::Image image)
 {
   tinygltf::Model& model = m_scene.m_model;
 
+  ThumbnailEdit edit;
+  edit.previous = model.asset.thumbnail;
+
+  // The previous thumbnail's image is the one this replaces, unless a texture shares it or backs onto it.
+  if(canReloadImageInPlace(edit.previous))
+  {
+    edit.replaced                          = std::move(model.images[edit.previous]);
+    model.images[edit.previous]            = std::move(image);
+    m_scene.m_dirtyFlags.thumbnailReplaced = true;
+    return edit;
+  }
+
   // Same rule as an imported texture: an append at the tail is reconciled in place, anything else rebuilds.
   const bool cleanTailAppend = !model.images.empty() && !model.textures.empty();
-  const int  previous        = model.asset.thumbnail;
 
   model.images.push_back(std::move(image));
   model.asset.thumbnail = static_cast<int>(model.images.size()) - 1;
 
   (cleanTailAppend ? m_scene.m_dirtyFlags.texturesTailChanged : m_scene.m_dirtyFlags.texturesChanged) = true;
-  return previous;
+  return edit;
 }
 
-void SceneEditor::restoreThumbnail(int previous)
+void SceneEditor::restoreThumbnail(ThumbnailEdit edit)
 {
   tinygltf::Model& model = m_scene.m_model;
+  if(edit.replaced)
+  {
+    assert(model.asset.thumbnail == edit.previous);
+    model.images[edit.previous]            = std::move(*edit.replaced);
+    m_scene.m_dirtyFlags.thumbnailReplaced = true;
+    return;
+  }
+
   assert(!model.images.empty() && model.asset.thumbnail == static_cast<int>(model.images.size()) - 1);
   model.images.pop_back();
-  model.asset.thumbnail = previous;
+  model.asset.thumbnail = edit.previous;
 
   (!model.images.empty() && !model.textures.empty() ? m_scene.m_dirtyFlags.texturesTailChanged :
                                                       m_scene.m_dirtyFlags.texturesChanged) = true;

@@ -227,12 +227,22 @@ public:
   // assigned to, so callers should assign the returned index to a slot before the rebuild runs.
   [[nodiscard]] int importImageAsTexture(const std::filesystem::path& path, std::string* error = nullptr);
 
-  // glTF 2.1 asset.thumbnail: append `image` (encoded bytes in image.image, as_is) to model.images and make it the
-  // thumbnail. The image it replaces stays in the model (undo restores it, and a texture may use it). Returns the
-  // previous asset.thumbnail (-1: none). SetThumbnailCommand makes it undoable through restoreThumbnail().
-  int setThumbnail(tinygltf::Image image);
-  // Undo of setThumbnail: pop the appended image and make `previous` the thumbnail again.
-  void restoreThumbnail(int previous);
+  // What setThumbnail changed, for SetThumbnailCommand to undo.
+  struct ThumbnailEdit
+  {
+    int                            previous = -1;  // asset.thumbnail before the edit (-1: none)
+    std::optional<tinygltf::Image> replaced;       // the previous thumbnail's image, when it was overwritten in place
+  };
+
+  // glTF 2.1 asset.thumbnail: make `image` (encoded bytes in image.image, as_is) the thumbnail. The previous
+  // thumbnail's image is overwritten in place when no texture uses it, so a re-capture never leaves an orphan
+  // image behind; otherwise `image` is appended to model.images (a texture still needs the old one).
+  [[nodiscard]] ThumbnailEdit setThumbnail(tinygltf::Image image);
+  // True when image `imageIndex` can be reloaded on the GPU in place (SceneVk::replaceImage): it exists, no texture
+  // references it, and it is not image 0 while a texture falls back to image 0's view.
+  [[nodiscard]] bool canReloadImageInPlace(int imageIndex) const;
+  // Undo of setThumbnail: put the overwritten image back, or pop the appended one and restore edit.previous.
+  void restoreThumbnail(ThumbnailEdit edit);
 
   // Replace the pixels of an existing image (by index) with those of a file, in place: every texture
   // and material keeps pointing at this image index. Validated up front; false + *error on failure.
@@ -292,6 +302,10 @@ public:
 
 private:
   Scene& m_scene;
+
+  // True when a texture has no valid source image: the GPU gives it image 0's view (SceneVk::pushDefaultTextureView),
+  // so image 0 cannot be reloaded in place without leaving that texture on a retired view.
+  [[nodiscard]] bool anyTextureUsesDefaultImage() const;
 
   // Register an image file's directory as an image search path so its (absolute) URI resolves at load.
   void registerImageSearchDir(const std::filesystem::path& path);

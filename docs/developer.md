@@ -441,6 +441,13 @@ only at exit). The variant LRU never evicts the universal entries.
   [`gltf_material_eval.h.slang`](../shaders/gltf_material_eval.h.slang). See the
   [KHR_materials_retroreflection](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_retroreflection/README.md) specification.
 
+### Image path resolution
+
+Scene loading probes image paths through `detail::findImageFile` (`gltf_scene_loading.hpp`).
+These probes are silent, including extension fallbacks and external-asset image sharing;
+the texture loader reports final failures. External assets register each image search folder
+once, so missing textures do not repeatedly search and log the same directory per mesh.
+
 ### OpenEXR material textures
 
 A glTF image whose file is OpenEXR (`uri` ending in `.exr`, `mimeType` `image/x-exr` by convention)

@@ -250,10 +250,10 @@ Host — build the emitter list (`SceneVk::uploadEmissiveTriangles`):
 
 1. Walk every **render node** (an instance of a primitive) and look at its material.
 2. Keep it if it emits: `emissiveFactor × emissiveStrength` is non-black. An emissive texture does not
-   change that. Selection uses the constant factor only, and the shader multiplies the radiance by the
-   texture at the sampled point (`emissiveTextureAt`, sharpest mip; the photon emitter of the caustics
-   does the same). The texture is therefore unbiased but not importance-sampled: a high-contrast
-   texture (a thin line, a small bright area) stays noisy.
+   change that. Selection uses the constant factor only. At the sampled point, `emittedRadiance`
+   applies the texture and clearcoat attenuation in the outgoing direction for both direct light
+   and photons. Both use the sharpest mip. Selection ignores texture contrast, so a thin bright
+   line can stay noisy.
 3. For each triangle of that primitive, store a **reference** — render node, primitive, triangle
    index — plus the **radiance** (not baked vertices, so the shader reads live geometry/transforms)
    and a flags word: double-sided, and has an emissive texture (a flat emitter skips the texture read).

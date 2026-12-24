@@ -345,7 +345,7 @@ PhotonEmission causticEmit(inout uint seed, float2 aim)
 
       const float areaPdf = emitterDefensiveLuminance(emissiveTriangle.radiance) / totalWeight;  // selection pmf over the area
       // The texture rides on the flux, as in the light sampler: the pick above ignores it (constant radiance).
-      photon.flux = emissiveTriangle.radiance * emissiveTextureAt(emissiveTriangle, b1, b2) * cosL
+      photon.flux = emittedRadiance(emissiveTriangle, b1, b2, photon.direction) * cosL
                     / (probs.lightWeight * probs.emissiveWeight * areaPdf * pdf * count);
       photon.valid = any(photon.flux > 0.0F);
     }
@@ -470,7 +470,8 @@ void causticSplat(IRaytracer raytracer, HitState hit, bsdf::Material mat, float3
 
   // The material toward the camera. k1 plays the view, k2 the light: the BSDF is reciprocal, and
   // the cosine it returns is then the one at the receiver toward the camera, which the measure needs.
-  const float3 response = bsdf::evaluate(mat, bsdf::makeView(mat, -photonDirection, bsdf::noAlbedos()), toCamera, bsdf::NoAlbedoTable());
+  const float3 response =
+      bsdf::evaluate(mat, bsdf::makeView(mat, -photonDirection, bsdf::noAlbedos()), toCamera, bsdf::NoAlbedoTable());
   if(!any(response > 0.0F))
     return;
 
@@ -637,7 +638,8 @@ bool causticSum<let SHINY : int>(HitState hit, bsdf::Material mat, float3 outgoi
           const float3 flux   = causticUnpackFlux(photon.flux);
           if(SHINY != 0)
           {
-            const float3 response = bsdf::evaluate(mat, bsdf::makeView(mat, from, bsdf::noAlbedos()), outgoing, bsdf::NoAlbedoTable());  // BSDF times the cosine toward `outgoing`
+            const float3 response = bsdf::evaluate(mat, bsdf::makeView(mat, from, bsdf::noAlbedos()), outgoing,
+                                                   bsdf::NoAlbedoTable());  // BSDF times the cosine toward `outgoing`
             sum += flux * response * (weight * causticAdjoint(from, outgoing, mat.core.frame.N, hit.geonrm));
           }
           else

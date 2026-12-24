@@ -10,6 +10,8 @@ Scripts and configs for performance regression checks. Full documentation: [docs
 | `benchmark_paths.py` | Path, executable, and scene-list resolution |
 | `benchmark_runner.py` | Subprocess orchestration for headless and sequencer runs |
 | `benchmark_results.py` | JSON/log parsing, CSV output, and comparisons |
+| `techniques.py` | Headless GPU pass comparison of ray query, RTX and RTX with SER via renderer MCP |
+| `nsight_trace.py` | Capture one backend via Nsight Graphics MCP and report counters and shader hotspots for the same marker |
 | `convergence.py` | Two builds, each against its own reference; convergence curves and OIDN error |
 | `quick.cfg` / `matrix.cfg` | Sequencer scripts (optional, heavier) |
 | `tests/` | Parser and comparison fixture tests |
@@ -23,7 +25,19 @@ python utils/benchmark/benchmark.py headless --scene resources/shader_ball.gltf 
 
 # Optional: scripted GPU profiler matrix
 python utils/benchmark/benchmark.py run quick.cfg --scene resources/shader_ball.gltf
+
+# GPU pass times with repeated, order-balanced windows on a device with SER
+python utils/benchmark/techniques.py resources/shader_ball.gltf --json build/techniques.json
+
+# Use the native Nsight Graphics 2026.4 or 2027.1 server and an unused capture directory
+python utils/benchmark/nsight_trace.py resources/shader_ball.gltf --ngfx /path/to/ngfx-mcp --mode RQ --out build/profile-rq
+
+# Check expected graphics and memory frequencies on this machine during timing
+python utils/benchmark/nsight_trace.py resources/shader_ball.gltf --ngfx /path/to/ngfx-mcp --fixed-clocks 1110 8801 --out build/clock-check
 ```
+
+The [MCP guide](../../docs/mcp.md) explains how to inspect the timing windows and use the same
+workload in Nsight Graphics. The comparison uses the Python standard library and an MCP-enabled build.
 
 Compare two builds:
 

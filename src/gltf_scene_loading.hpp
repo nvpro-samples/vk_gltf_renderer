@@ -31,6 +31,20 @@
 
 namespace nvvkgltf::detail {
 
+// Probe without logging: a missing image can be checked against many directories and extensions.
+// Callers report the final failure, rather than a diagnostic for every unsuccessful candidate.
+inline std::filesystem::path findImageFile(const std::filesystem::path& filename, const std::vector<std::filesystem::path>& searchPaths)
+{
+  for(size_t i = 0; i < searchPaths.size(); i++)
+  {
+    const std::filesystem::path candidate = searchPaths[i] / filename;
+    std::error_code             ec;
+    if(std::filesystem::exists(candidate, ec))
+      return candidate;
+  }
+  return {};
+}
+
 // glTF 2.1 file aliases: while loading a referenced glTF, redirect any of its inner URIs that match
 // an alias to another entry in the owner's `files` table (used for shared-resource packing or for
 // overriding inner data). Aliases are declared on the owner's File entry that points to this glTF.

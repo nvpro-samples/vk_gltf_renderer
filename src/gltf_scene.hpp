@@ -756,6 +756,10 @@ public:
     bool                    primitivesChanged   = false;  // BLAS rebuild needed (primitive set changed)
     bool                    texturesChanged = false;  // Full texture rebuild needed (structural image/texture change)
     bool texturesTailChanged = false;  // Only adding or removing from the end of the texture list (SceneVk::syncTextureTail)
+    // The asset.thumbnail's image got new bytes in place (SceneVk::replaceImage). A flag, not an index: the image is
+    // looked up from asset.thumbnail when it is consumed, which image removal and insertion keep current. Not part of
+    // isEmpty(): no render reads that image, so it neither gates the material sync nor restarts the accumulation.
+    bool thumbnailReplaced = false;
     bool tlasVisibilityNeedsCpuSync = false;  // KHR_node_visibility / NV_node_shadow_casting: SceneEditor::updateVisibility / updateShadowCasting
     bool emissiveDirty = false;  // Emissive area-light list must be rebuilt (SceneVk::uploadEmissiveTriangles)
 
@@ -767,6 +771,7 @@ public:
       lights.clear();
       nodes.clear();
       samplers.clear();
+      thumbnailReplaced          = false;
       allRenderNodesDirty        = false;
       primitivesChanged          = false;
       texturesChanged            = false;

@@ -728,8 +728,10 @@ is not in the render; if a material also uses the same image, that material stil
 in pixels) and encoded as WebP (the default) or PNG; both choices are remembered. The grid, gizmo and bounding volumes are in the
 picture, the light and camera glyphs are not. It is one undo step, and a save writes it into the file. Because
 `asset.thumbnail` is a glTF 2.1 property, that save is a glTF 2.1 file (the usual version prompt appears for a 2.0
-scene). A thumbnail the file already had stays in the file; if a material uses it, it keeps rendering, otherwise delete it in
-Elements > Images (the current thumbnail itself cannot be deleted there).
+scene). A capture replaces the file's previous thumbnail image, so capturing again never leaves a second image behind; only
+when a texture references that image (as its source or as a fallback source, whether or not a material uses the texture) does
+it stay, and the new capture is added next to it. (The current thumbnail itself
+cannot be deleted in Elements > Images.)
 
 ### Visibility
 

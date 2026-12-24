@@ -13,6 +13,8 @@ each one headless to a linear .hdr, and checks, for both path-tracing techniques
   - energy: a quad textured with a white and gray checker, or a white and black one, lights the floor
     like a flat quad of the mean radiance (the light sample and the BSDF hit weigh the textured
     emitter the same way, black texels included),
+  - clearcoat darkens the visible emitter, the light it casts and its photons through a clear pane,
+  - a tinted sheet attenuates the unlit surface seen through it,
   - a uniformly white textured quad is as noisy as the same flat quad: alone in the scene, beside a flat
     emitter, and under the default sky and its sun,
   - the beta caustics treat a textured quad like the flat quad of the same radiance: the floor under a
@@ -235,10 +237,10 @@ def read_hdr(path):
     return width, height, pixels
 
 
-def floor_luminance(path):
-    """Luminance of every pixel of the floor region, row by row."""
+def floor_luminance(path, region=FLOOR):
+    """Luminance of every pixel of the requested region, row by row."""
     width, height, px = read_hdr(path)
-    left, top, right, bottom = FLOOR
+    left, top, right, bottom = region
     values = []
     for y in range(int(top * height), int(bottom * height)):
         for x in range(int(left * width), int(right * width)):
@@ -260,7 +262,7 @@ class Renderer:
     def __init__(self, exe, out):
         self.exe, self.out = exe, out
 
-    def render(self, scene, technique_name, env, samples, extra=()):
+    def render(self, scene, technique_name, env, samples, extra=(), region=FLOOR):
         """Renders SCENES[scene]; returns the floor's luminance."""
         technique = TECHNIQUES[technique_name]
         image = self.out / f"{scene}_{technique_name}_env{env}_{samples}.hdr"
@@ -275,11 +277,73 @@ class Renderer:
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0 or not image.exists():
             sys.exit(f"render failed ({result.returncode}): {' '.join(cmd)}\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}")
-        return floor_luminance(image)
+        return floor_luminance(image, region)
 
     def scene_noise(self, scene, technique_name, env, extra=()):
         high = self.render(scene, technique_name, env, HIGH_SAMPLES, extra)
         return noise(self.render(scene, technique_name, env, LOW_SAMPLES, extra), high)
+
+
+def clearcoat_emission(renderer, technique_name):
+    """CC-5. One bounce isolates direct emission and the floor's light sample from interreflection."""
+    images = []
+    for coat in (0, 1):
+        scene = make_scene([emitter(None, 1.0, 0.06, (0.0, 0.25, 0.0))])
+        scene["extensionsUsed"].append("KHR_materials_clearcoat")
+        scene["materials"][1].update(doubleSided=True, extensions={"KHR_materials_clearcoat": {"clearcoatFactor": coat}})
+        # Center the light so the choice of up vector at the pole does not matter.
+        scene["nodes"][1].update(translation=[0, 4, 0], rotation=[-math.sqrt(0.5), 0, 0, math.sqrt(0.5)])
+        scene["cameras"] = [{"type": "orthographic", "orthographic": {"xmag": 1.3, "ymag": 1.3, "znear": 0.05, "zfar": 10}}]
+        name = f"emission_coat_{coat}"
+        (renderer.out / f"{name}.gltf").write_text(json.dumps(scene))
+        images.append(renderer.render(name, technique_name, ENV_NONE, LOW_SAMPLES,
+                                      ("--gltfCamera", "0", "--ptMaxDepth", "1"), region=(0, 0, 1, 1)))
+
+    def patch(image, x):
+        return sum(image[y * IMAGE_SIZE + i] for y in range(IMAGE_SIZE // 2 - 4, IMAGE_SIZE // 2 + 4)
+                   for i in range(x - 4, x + 4)) / 64
+
+    for label, x, offset in (("visible", IMAGE_SIZE // 2, 0), ("sampled", 3 * IMAGE_SIZE // 4, 0.65)):
+        bare, coated = (patch(image, x) for image in images)
+        ratio = coated / bare if bare > 0 else 0
+        cosine = 0.25 / math.hypot(0.25, offset)
+        expected = 0.96 * (1 - (1 - cosine) ** 5)
+        # Allow for RGBE quantization and the finite patch and light around the center ray.
+        yield abs(ratio - expected) < 0.015, f"{technique_name}: {label} coated emission {ratio:.4f}, expected {expected:.4f}"
+
+
+def transmitted_unlit(renderer, technique_name):
+    """A sheet with unit IOR and no roughness simply multiplies the unlit white floor by its tint."""
+    scene = make_scene([emitter(None, 0, 2, (0, 0.5, 0))])
+    scene["nodes"][1].update(translation=[0, 4, 0], rotation=[-math.sqrt(0.5), 0, 0, math.sqrt(0.5)])
+    scene["extensionsUsed"].append("KHR_materials_unlit")
+    scene["materials"][0] = {"extensions": {"KHR_materials_unlit": {}}}
+    scene["materials"][1] = {
+        "doubleSided": True,
+        "pbrMetallicRoughness": {"baseColorFactor": [0.25, 0.25, 0.25, 1], "metallicFactor": 0, "roughnessFactor": 0},
+        "extensions": {"KHR_materials_transmission": {"transmissionFactor": 1}, "KHR_materials_ior": {"ior": 1}},
+    }
+    (renderer.out / "unlit.gltf").write_text(json.dumps(scene))
+    values = renderer.render("unlit", technique_name, ENV_NONE, 16, ("--gltfCamera", "0", "--ptMaxDepth", "3"),
+                             region=(0.48, 0.48, 0.52, 0.52))
+    mean = sum(values) / len(values)
+    return abs(mean - 0.25) < 0.01, f"{technique_name}: unlit through tinted sheet {mean:.4f}, expected 0.25"
+
+
+def coated_photons(renderer, technique_name):
+    """Through a clear pane the floor should lose at least the coat's normal-incidence reflection."""
+    totals = []
+    for coat in (0, 1):
+        scene = make_scene([emitter("white", 1, 0.3, AT)], pane=True)
+        scene["extensionsUsed"].append("KHR_materials_clearcoat")
+        scene["materials"][1]["extensions"] = {"KHR_materials_clearcoat": {"clearcoatFactor": coat}}
+        name = f"photon{coat}"
+        (renderer.out / f"{name}.gltf").write_text(json.dumps(scene))
+        totals.append(sum(renderer.render(name, technique_name, ENV_PLAIN, 128,
+                                          ("--gltfCamera", "0", "--plainColor", "0", "0", "0", "--ptCaustics", "1"))))
+    ratio = totals[1] / totals[0] if totals[0] else 0
+    # Most photons land close to normal incidence. Allow for oblique rays and sampling noise.
+    return 0.90 < ratio < 0.98, f"{technique_name}: coated photon lighting {ratio:.4f}x of bare"
 
 
 def main():
@@ -308,6 +372,11 @@ def main():
         return ratio, f"{technique_name}: {label} (noise {ratio:.2f}x of {twin}, limit {NOISE_LIMIT})"
 
     for technique_name in TECHNIQUES:
+        for ok, message in clearcoat_emission(renderer, technique_name):
+            check(ok, message)
+        check(*transmitted_unlit(renderer, technique_name))
+        check(*coated_photons(renderer, technique_name))
+
         # Energy, no environment: the textured quad is the only light, so it is light-sampled and hit by BSDF rays.
         for scene, twin, levels in (("checker", "checker_twin", "white and gray"), ("checker_bw", "checker_bw_twin", "white and black")):
             textured = sum(renderer.render(scene, technique_name, ENV_NONE, ENERGY_SAMPLES))

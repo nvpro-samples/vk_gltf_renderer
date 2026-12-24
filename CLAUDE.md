@@ -33,9 +33,9 @@ C++20. Host and device share structs via `shaders/shaderio.h`.
 | The shadow catcher: the ratio estimator, what cancels, the alpha matte, what it does not reproduce yet | [docs/shadow_catcher.md](docs/shadow_catcher.md) |
 | The path tracer shader for newcomers, function by function (`processPixel` → `pathTrace` → `pathTraceOneBounce`): payload, hit state, environment MIS, light choice, lobes, evaluation vs sampling, the shadow ray, volumes | [docs/pathtracer_walkthrough.md](docs/pathtracer_walkthrough.md) |
 | The math of `bsdf::evaluateMis` and `bsdf::sample` (value, pdf, weight, L, event), field by field, with the core (Lambert + GGX + Fresnel), each `KHR_materials_*` extension as a change to a lobe, and what we add beyond the specification; math, source link and function for every formula | [docs/khronos_pbr_implementation.md](docs/khronos_pbr_implementation.md) |
-| Details behind that guide: mirror-only materials, volume transport and the path estimator, the thin-film model, the rasterizer, tests and known gaps, the reference algorithm | [docs/khronos_pbr_appendices.md](docs/khronos_pbr_appendices.md) |
+| Details behind that guide: mirror-only materials, index-matched boundaries, volume transport and the path estimator, the thin-film model, the rasterizer, tests and known gaps, the reference algorithm | [docs/khronos_pbr_appendices.md](docs/khronos_pbr_appendices.md) |
 | Environment *pipeline*: the analytic bake, lighting vs background fields, preview/commit | [docs/developer.md](docs/developer.md) (§ Environment Lighting) |
-| MCP shader timing: enabling `--mcp`, the tool surface, measuring a change | [docs/mcp.md](docs/mcp.md) |
+| MCP shader timing, comparing ray query with RTX and SER, and profiling with Nsight Graphics | [docs/mcp.md](docs/mcp.md) |
 | Runtime behavior, editor workflows, features | [docs/user-guide.md](docs/user-guide.md) |
 | DLSS / OptiX / OIDN denoising, motion vectors, jitter/reset (incl. why animated meshes ghost) | [docs/denoising.md](docs/denoising.md) |
 | Windows clean / incremental build performance, CMake-GUI, PCH and unity tradeoffs | [docs/developer.md](docs/developer.md) (§ Windows build performance) |
@@ -81,6 +81,8 @@ with the code, the code wins (fix the doc — see "Keep the docs true").
   acceleration structures (`SceneRtx`), editing, animation, merge, compaction. glTF 2.1 external
   assets are placed by `gltf_scene_external_assets.cpp`, each referenced file loaded once per scene
   and static content drawn as instance sets.
+  Image lookup probes use the silent helper in `gltf_scene_loading.hpp`; external assets register
+  each search folder once (see `docs/developer.md`, Image path resolution).
 - `src/env_baker.*`, `src/gltf_environment_sky.*` — the analytic sky bake (an authored or
   physical sky becomes the same lat-long image + alias table an HDR file would) and
   `OMI_environment_sky` load/save.
@@ -100,7 +102,9 @@ with the code, the code wins (fix the doc — see "Keep the docs true").
 - `src/mcp_timing.{cpp,hpp}` — the optional MCP endpoint (`--mcp`): recompile
   shaders and time a GPU pass, so an agent can measure a shader change. Loading
   and every other setting go through the parameter registry instead. Built only
-  when `NVPRO2_ENABLE_nvmcp` is on. See [docs/mcp.md](docs/mcp.md).
+  when `NVPRO2_ENABLE_nvmcp` is on. The benchmark clients in `utils/benchmark/` use
+  `techniques.py` for uninstrumented timings and `nsight_trace.py` for native Nsight
+  Graphics MCP captures and clock-verified timings. See [docs/mcp.md](docs/mcp.md).
 - `src/dlss*`, `src/optix_denoiser*`, `src/oidn_denoiser*`, `src/vk_cuda*` — AI denoisers + CUDA interop
   (OIDN runs on Vulkan compute through the prebuilt [vk_oidn](https://github.com/nvpro-samples/vk_oidn) package).
   `src/denoiser_handoff*` blends from DLSS-RR's image to OptiX / OIDN's when both are on

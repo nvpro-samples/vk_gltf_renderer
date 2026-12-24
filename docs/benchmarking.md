@@ -189,7 +189,42 @@ of CPU while reporting ~0 GPU), and everything else in the loop. For judging a c
 tracer it is the wrong instrument -- it has been observed to disagree with itself by more than 10%
 and to reverse the sign of a real 12% difference.
 
-Use the profiler instead: run the sequencer at log level `eSTATS` and read the `Path Trace (RQ)` /
+For a headless three-way comparison, use [the renderer MCP benchmark](mcp.md#enable-it).
+It times the path trace on the GPU and checks the effective SER setting. The same guide covers
+[Nsight Graphics GPU Trace](mcp.md#using-nsight-graphics-mcp) for investigating a measured difference.
+For A/B tests on a GPU with variable boost clocks, use the [clock-checked comparison](mcp.md#timing-at-verified-clocks)
+with the same scene arguments on both builds.
+
+### Research scene workloads
+
+These settings use the first embedded camera, one sample per frame, depth eight and the
+scene's environment. Set `$scenes` to the `scenes` directory in a gltf-research-scenes checkout.
+Use the same arguments with `nsight_trace.py` and replace `--json` and its path with
+`--ngfx`, `--mode` and `--out` as shown in the [MCP guide](mcp.md#using-nsight-graphics-mcp).
+
+```powershell
+$bench = "utils/benchmark/techniques.py"
+$common = @("--camera", "0", "--spp", "1", "--depth", "8", "--warmup", "65", "--frames", "60")
+$dragon = "$scenes/sss-dragon/gltf"
+python $bench "$dragon/sss_dragon_extended.gltf" @common --size 800 600 --no-shadow-transmission --hdr "$dragon/sss_dragon_environment.hdr" --json build/dragon.json
+$head = "$scenes/head/gltf"
+python $bench "$head/head_extended.gltf" @common --size 960 540 --no-shadow-transmission --hdr "$head/head_environment.hdr" --json build/head.json
+$room = "$scenes/classroom/gltf"
+python $bench "$room/classroom_extended.gltf" @common --size 960 540 --hdr "$room/classroom_environment.hdr" --json build/classroom.json
+python $bench "$scenes/classroom2/gltf/classroom2.glb" @common --size 960 504 --hdr "$scenes/common/sunflowers_environment.hdr" --intensity 8 --json build/classroom2.json
+python $bench "$scenes/cornell-caustic/gltf/cornell_caustic_extended.gltf" @common --size 640 640 --no-env --caustics --json build/cornell.json
+```
+
+For Cornell, `--caustics` explicitly enables photon tracing and gathering, checks for the
+`Caustics` timer and measures `GltfRenderer::onRender` over a second window. Compare
+`render_median_ms` to include photon generation and tonemapping. The usual `median_ms`
+only covers the path trace. Keep the warmup and window lengths fixed because the photon
+gather radius shrinks during accumulation. The head and dragon use the shadow-transmission
+setting in their conversion notes. Classroom2 exercises mixed alpha modes.
+
+### Scripted sequences
+
+For scripted sequences, run the profiler at log level `eSTATS` and read the `Path Trace (RQ)` /
 `Path Trace (RTX)` GPU timer, with the sample count pinned so every frame does identical work.
 
 ```bash

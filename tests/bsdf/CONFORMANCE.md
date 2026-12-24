@@ -83,7 +83,7 @@ albedo. See the [README](README.md).
 | CC-2 | I | `clearcoat_fresnel = 0.04 + 0.96 (1 - abs(V.Nc))^5`; the coat BRDF takes all dot products with `Nc` | compose: clearcoat presets | covered |
 | CC-3 | N | The coat's index is independent of the base `ior` (always 1.5) | compose: clearcoat over ior 1.8 | covered |
 | CC-4 | N | Without `clearcoatNormalTexture` no normal mapping is applied to the coat, even if the base is normal mapped | none (rendered by hand on the Khronos sample assets ClearCoatCarPaint and ClearcoatWicker: only the coat's highlights change, no NaN) | fixed: `evaluateMaterial` takes `Nc = state.N` (the interpolated vertex normal) and builds the coat map on `(state.T, state.B, state.N)`, as the base's does; todo: an automated check (the `Nc` debug view of a base-mapped, coated asset against the vertex normal) |
-| CC-5 | I | Emission is darkened: `emission (1 - clearcoat · clearcoat_fresnel)` | none | **open**: the rasterizer scales the emission by `1 - kc` (RAS-4); the path tracer does not, because its light sampler and the caustic photons carry no coat factor either and a factor on the emitter hit alone makes the two MIS techniques disagree. It needs a coat field on `EmissiveTriangle`, the factor in `sampleEmissiveTriangle` and in the photon emission, and a render test (BSDF-only against light-only) |
+| CC-5 | I | Emission is darkened by the coat's Fresnel share | [clearcoat_emission](../render/emissive_texture.py) checks normal and oblique emission against Schlick on both tracing paths | `coated_photons` checks the change in lighting through a clear pane. |
 | CC-6 | N | clearcoat = factor × tex.r, roughness = factor × tex.g | none | todo |
 | CC-7 | N | Clearcoat layered under nothing but sits on top of sheen | compose: all layers | covered |
 
@@ -123,6 +123,7 @@ albedo. See the [README](README.md).
 | VOL-5 | N | The refraction direction depends on `KHR_materials_ior` only | compose: volume presets; sample: btdf lobes (the refracted direction and its density) | covered |
 | VOL-6 | N | attenuationColor, attenuationDistance, thickness are not textured except `thicknessTexture` (raster) | none | todo |
 | VOL-7 | I | A boundary between two media of the same index (`ior` 1.0 in air, or the index of the medium around the object) does not bend the ray: the transmission is a delta straight through. The refraction half vector `eta_V V + eta_L L` is 0 there | sample: 4 (the albedo of a same-index boundary is 1), 5 (the delta takes the share `1 - F(N.V)`, carries the tint, goes in the direction `-V`); the density of the lobe is 0 and the sample's is `kDirac` | covered. The `ior 1.0` row of the Khronos IOR test grid rendered black while the refracted sample's density was 0 / 0 and the sampler absorbed it: the delta is marked explicitly |
+| VOL-8 | C | At an exact match to air, `isIndexMatchedVolume` removes dielectric reflection on surface and shadow paths for fully transmissive, nonmetallic volumes without clearcoat or iridescence | [volume_transmittance.py](../render/volume_transmittance.py) compares a light just inside and outside a fog box on both backends | Integration coverage of the fog case. The test does not isolate the two Fresnel terms. |
 
 ## KHR_materials_diffuse_transmission
 

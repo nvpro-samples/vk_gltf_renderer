@@ -22,12 +22,87 @@ different port. Point your agent's MCP client at that URL — for Claude Code, `
 --scope local --transport http vk_gltf_renderer http://127.0.0.1:7671/mcp`, which keeps the
 registration on your machine rather than in the repository.
 
-**For timing, run the interactive app.** The timings you get are those of a live window, so leave
-it alone while measuring, and treat numbers taken while the window was occluded, resized or
-interacted with as void.
+**For a repeatable comparison**, run [techniques.py](../utils/benchmark/techniques.py) from the
+repository root. It starts its own headless renderer on a temporary loopback port. For interactive
+measurements, leave the window visible and untouched throughout each window.
 
-**For captures, `--headless --frames 0 --mcp` works without a window.** A zero frame count keeps
-headless rendering until `nvpro_shutdown`. Set `cameraString` (`"{eye}, {center}, {up}, {fov},
+```bash
+python utils/benchmark/techniques.py resources/shader_ball.gltf --json build/techniques.json
+```
+
+The script rotates ray query, RTX and RTX with SER through the same positions, warms up after
+each switch and reports the median of the GPU timer medians. It reads back the active settings
+to catch unsupported SER. Both RTX variants use the same timer name. Check the spread in the JSON
+before interpreting a small difference. Run a surface scene and a scattering scene separately.
+
+### Using Nsight Graphics MCP
+
+[Nsight Graphics MCP](https://docs.nvidia.com/nsight-graphics/UserGuide/automation.html) controls GPU Trace.
+The renderer has its own MCP endpoint. [nsight_trace.py](../utils/benchmark/nsight_trace.py)
+uses both. It launches the renderer through Nsight, waits for real GPU samples via the renderer,
+checks the active backend and triggers one capture. It closes the target before reopening the trace.
+
+Tested on Windows with Nsight Graphics 2026.4 and 2027.1 on an Ada GPU. Point `--ngfx` at the package's
+`host/windows-desktop-nomad-x64/ngfx-mcp.exe`. Keep the matching target libraries in place.
+The client starts the **native** stdio profile with flat tool discovery and `server/discover`.
+The native protocol and schemas are version specific. See the package's
+`docs/ngfx-mcp/McpAgentReference.md`. On 2026.4 the workflow profile's
+`ngfx_take_gpu_trace` returned a null response even when the target was rendering.
+
+```powershell
+$ngfx = (Get-ChildItem 'C:\Program Files\NVIDIA Corporation\Nsight Graphics 2026.4.0' -Recurse -Filter ngfx-mcp.exe | Select-Object -First 1).FullName
+python utils/benchmark/nsight_trace.py resources/shader_ball.gltf --ngfx $ngfx --mode RQ --out build/profile-rq
+python utils/benchmark/nsight_trace.py resources/shader_ball.gltf --ngfx $ngfx --mode RTX+SER --out build/profile-ser
+```
+
+In `profile.json`, each hotspot's `percent` is its share of total samples. The values in
+`stall_percent_of_scope` are percentages within that hotspot. The reader resolves names from
+each capture because the numerical stall IDs can change between Nsight versions.
+
+Use a new directory per run. Pass `--architecture` for another GPU family. The capture uses
+a manual trigger and limits of 25 submits and 800 ms because headless runs have no presents.
+For slow scenes try `--submits 5` to reduce the trace size and peak memory during analysis.
+The script saves the trace and `profile.json`. It selects the middle `PathTracer::onRender`
+marker by duration on the first queue, resolves counters by name and queries shader hotspots
+for that same interval. The marker covers the path tracer, including active auxiliary work.
+A hotspot percentage is a share of sampled PCs. It does not measure the wall time of a line.
+Keep raw traces local because they can contain process names and source paths.
+
+Use the same scene and options with `techniques.py` for timings without instrumentation.
+Profiler sampling and clock changes can alter the ranking. Check multiple windows, GPU clocks
+and fixed-seed linear HDR output. When a change advances the random stream differently, also
+compare with independent seeds as described in [benchmarking.md](benchmarking.md).
+
+### Timing at verified clocks
+
+[GPU Trace](https://docs.nvidia.com/nsight-graphics/UserGuide/gpu-trace-overview.html)
+normally locks graphics to base frequency. On the tested Windows laptop the lock was
+active during a manual session before triggering a trace. Use `--fixed-clocks`
+to time all three backends in that session. Add `--mode RTX+SER` (or `RQ` or `RTX`)
+to time three windows on one backend and avoid pipeline switches. The two integers are the
+**expected** graphics and memory clocks in MHz. They are specific to the machine.
+
+```powershell
+nvidia-smi base-clocks
+python utils/benchmark/nsight_trace.py resources/shader_ball.gltf --ngfx $ngfx --fixed-clocks 1110 8801 --out build/check-clocks
+```
+
+The client uses read-only NVML on a machine with one NVIDIA GPU. It checks both clocks
+before and after each timer request and polls every 20 ms while the request runs, including
+warmup. The session keeps shader profiling off and never triggers trace collection.
+Each mismatch discards the window. After five attempts the run fails. Check `timing.json`
+for poll counts and rejected frequencies. A clock sample can miss shorter excursions.
+The session closes on completion or error. The script makes no system clock changes.
+
+Monitor temperatures and power limits during repeated runs. Leave time to cool between
+heavy scenes when needed. Keep both versions at the same resolution, sample count, depth,
+camera, light settings and timing window lengths. A profiler attachment can affect the
+driver, so compare timings within one method. Use separate traces to explain the results.
+
+### Headless captures
+
+Use `--headless --frames 0 --mcp` with a scene and a sample cap large enough to last until
+`nvpro_shutdown`. An explicit sample cap ends the run when reached. Set `cameraString` (`"{eye}, {center}, {up}, {fov},
 {near, far}"`, independent of the glTF cameras), wait for accumulation, then set `screenshot` to a
 .png/.jpg path; `nvpro_save_screenshot` / `nvpro_capture_screenshot` need a swapchain.
 
@@ -128,8 +203,8 @@ that.
 - **One bad value rejects the whole write.** `nvpro_set_parameters` validates every entry first
   (unknown name, out-of-range value) and applies none if any fails, so check the response — a
   batch that mixes a rejected name with good ones silently changes nothing.
-- **Parameter writes persist.** They land in the `.ini` on shutdown like any other setting, so a
-  measurement session leaves its configuration behind for the next run, including a headless one.
+- **Interactive parameter writes can persist** in the `.ini` on shutdown. Headless and benchmark
+  runs leave the interactive configuration alone.
 - **The environment rebuild is not a profiler section.** `EnvBaker::commit()` records into its
   own single-time command buffers and submits them outside the frame, so no `vk_gltf_measure`
   timer covers it. It prints its own wall-clock breakdown to the log instead; wall-clock is

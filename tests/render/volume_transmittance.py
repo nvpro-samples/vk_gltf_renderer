@@ -34,8 +34,8 @@ a linear .hdr and checks:
 
 Every check runs with both trace techniques, each of which has its own TraceShadow.
 
-The medium boxes have an IOR of 1, so there is no refraction and no Fresnel term at normal
-incidence, and the analytic ratios hold for the pixels at the center of the image.
+The fully transmissive boxes match air exactly. Light crosses their boundaries without
+bending or losing energy to reflection. The medium still attenuates each segment inside.
 
 Needs a GPU and a built renderer; uses only the Python standard library.
 
@@ -52,7 +52,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from volume_scatter_punctual import CAMERA_Z, IMAGE_SIZE, TECHNIQUES, cube_buffer, read_hdr, render
+from volume_scatter_punctual import CAMERA_Z, IMAGE_SIZE, SAMPLES, TECHNIQUES, cube_buffer, read_hdr, render
 
 SIGMA_T = 1.0  # extinction of the absorbing medium, 1/m
 
@@ -190,6 +190,9 @@ PANEL_D    = (1.0 + 0.48) + 0.48
 # A dense, bright fog, lit by a point light just under or just over its top face.
 FOG        = (medium(3.0, scatter=0.9),) + MEDIUM_BOX
 FOG_LIGHT_OFFSET = 0.02
+# A scatter very close to the point light can dominate the mean through its inverse-square falloff.
+# Accumulate more samples for both light positions without clamping those paths.
+FOG_SAMPLES = 2048
 
 FOG_LIGHT        = (5.0, [0.0, 1.5, 0.0])
 SHORT_DISTANCE   = 0.0002  # attenuationDistance 0.2 mm, the same sigma_t as FOG
@@ -266,7 +269,8 @@ def main():
         for name in SCENES:
             image_path = args.out / f"{name}_{technique_name}.hdr"
             image_path.unlink(missing_ok=True)
-            render(exe, (args.out / f"{name}.gltf").resolve(), image_path.resolve(), technique)
+            samples = FOG_SAMPLES if name in ("fog_light_inside", "fog_light_outside") else SAMPLES
+            render(exe, (args.out / f"{name}.gltf").resolve(), image_path.resolve(), technique, samples=samples)
             lum[name] = mean_luminance(image_path, REGION[name.split("_")[0]])
             print(f"{technique_name:10s} {name:24s} mean luminance {lum[name]:.6f}")
 
@@ -283,12 +287,12 @@ def main():
         check_ratio("panel lit and seen through the medium", lum["panel_in_medium"] / lum["panel_clear"],
                     math.exp(-SIGMA_T * PANEL_D), 0.05)
 
-        # Outside, the shadow rays also cross the top face, and the many that leave the fog near its
-        # top do so at grazing angles, where Schlick's Fresnel reflects much of the light even at IOR 1:
-        # the light inside comes out about 15% brighter. Without the medium on its shadow rays, it was 8x.
+        # The boundary matches air. The two light positions still illuminate different parts
+        # of the fog, and a nearby point light makes the estimate noisy. Missing attenuation
+        # on the final shadow segment makes the inside case many times brighter.
         inside, outside = lum["fog_light_inside"], lum["fog_light_outside"]
         check(0.97 * outside <= inside <= 1.3 * outside,
-              f"{technique_name}: fog lit from just inside matches just outside, up to the top face's Fresnel "
+              f"{technique_name}: fog illumination stays comparable across the index-matched boundary "
               f"({inside:.6f} vs {outside:.6f})")
 
         check_ratio("fog with sigma_t given over 0.2 mm matches the same sigma_t over 1 m",
